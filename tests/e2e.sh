@@ -2,7 +2,9 @@
 # End to end: a headless Neovim with the plugin in WSL mode, and tests/fake_app.py playing the app over TCP.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-TMP="$(mktemp -d)"
+# The real folder (macOS keeps temp behind /var -> /private/var): the app works under the project root the plugin
+# reports, which is resolved, so the fake app must too.
+TMP="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'kill "$NVIM_PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/discovery" "$TMP/work"
 SOCK="$TMP/nvim.sock"

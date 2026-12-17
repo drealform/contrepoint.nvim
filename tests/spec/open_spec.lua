@@ -1,4 +1,5 @@
 local open = require("contrepoint.open")
+local paths = require("contrepoint.paths")
 
 --- A file and a swap file for it in `dir`, made by a second Neovim with an unsaved change in it (Neovim asks only
 --- about such a swap file: one without changes it deletes, and one of a running Neovim its own default answers). With
@@ -71,7 +72,7 @@ T.test("a swap file of a running Neovim keeps Neovim's own choice (it edits, W32
   with_swap(dir, false, function()
     ok, err = pcall(open.edit, "edit", path)
     if ok then
-      T.eq(vim.fs.normalize(path), vim.fs.normalize(vim.api.nvim_buf_get_name(0)))
+      T.eq(paths.key(path), paths.key(vim.api.nvim_buf_get_name(0)))
     end
   end)
   vim.fn.jobstop(job)
@@ -82,7 +83,7 @@ T.test("'shortmess' holding A (no swap-file question) is kept: the file opens", 
   local path, dir = swapped_file("quiet.txt", false)
   with_swap(dir, true, function()
     open.edit("edit", path)
-    T.eq(vim.fs.normalize(path), vim.fs.normalize(vim.api.nvim_buf_get_name(0)))
+    T.eq(paths.key(path), paths.key(vim.api.nvim_buf_get_name(0)))
   end)
 end)
 
@@ -92,5 +93,5 @@ T.test("a file with no swap file opens as before", function()
   f:write("free\n")
   f:close()
   open.edit("drop", path)
-  T.eq(vim.fs.normalize(path), vim.fs.normalize(vim.api.nvim_buf_get_name(0)))
+  T.eq(paths.key(path), paths.key(vim.api.nvim_buf_get_name(0)))
 end)

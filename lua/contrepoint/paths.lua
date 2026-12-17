@@ -4,7 +4,35 @@ local M = {}
 
 local is_windows = vim.fn.has("win32") == 1
 
---- Absolute, normalized path with forward slashes (Neovim's view).
+--- The path with symlinks resolved the way Neovim names buffers: a folder is resolved whole; for a file only its
+--- folder is, so a symlinked file keeps its own name. A path that does not exist yet resolves its nearest existing
+--- folder and keeps the rest. Not on Windows, where Neovim keeps names as typed (a real path would also turn a
+--- subst or mapped drive into another name).
+local function resolve(abs)
+  local real = vim.uv.fs_realpath(abs)
+  if real then
+    local stat = vim.uv.fs_stat(real)
+    if stat and stat.type == "directory" then
+      return real
+    end
+  end
+  local rest = {}
+  local dir = abs
+  while true do
+    local parent = vim.fs.dirname(dir)
+    if parent == nil or parent == dir then
+      return abs
+    end
+    table.insert(rest, 1, vim.fs.basename(dir))
+    dir = parent
+    local real_dir = vim.uv.fs_realpath(dir)
+    if real_dir then
+      return (real_dir == "/" and "" or real_dir) .. "/" .. table.concat(rest, "/")
+    end
+  end
+end
+
+--- Absolute, normalized path with forward slashes (Neovim's view, symlinked folders resolved).
 function M.normalize(path)
   if path == nil or path == "" then
     return path
@@ -13,6 +41,9 @@ function M.normalize(path)
   abs = vim.fs.normalize(abs)
   if #abs > 1 and abs:sub(-1) == "/" and not abs:match("^%a:/$") then
     abs = abs:sub(1, -2)
+  end
+  if not is_windows then
+    abs = resolve(abs)
   end
   return abs
 end

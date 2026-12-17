@@ -14,7 +14,7 @@ local log = require("contrepoint.log")
 
 local M = {}
 
-M.PLUGIN_VERSION = "0.1.1"
+M.PLUGIN_VERSION = "0.1.2"
 M.PROTOCOL_VERSION = 1
 
 -- VS Code's language ids where Neovim's filetype differs.

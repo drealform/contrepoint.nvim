@@ -183,7 +183,7 @@ def main():
     conn.notify("editor/auth", {"token": info["token"]})
     hello = conn.result("editor/hello", {"appVersion": "1.0.2", "protocolVersion": 1, "appPid": 4242})
     check(hello["hostKind"] == "neovim" and hello["hostName"] == "Neovim", "hello: host kind and name")
-    check(hello["protocolVersion"] == 1 and hello["pluginVersion"] == "0.1.1", "hello: versions")
+    check(hello["protocolVersion"] == 1 and hello["pluginVersion"] == "0.1.2", "hello: versions")
     check(hello["reason"] == "startup", "hello: reason startup (auto-connect)")
     check(hello["reveal"] is True, "hello: reveal")
     check(hello["capabilities"] == {"decorations": True, "diffView": True, "reliableSaveSignal": True,

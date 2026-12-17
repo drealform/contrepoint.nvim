@@ -6,6 +6,9 @@ the logic runs in the app; the plugin only answers the app's editor protocol.
 
 Requires Neovim 0.10 or later and the Contrepoint app. No other dependencies.
 
+**Beta.** Used daily on Windows and from WSL; on Linux and macOS it is checked by CI only. Report problems in the
+[issues](https://github.com/drealform/contrepoint.nvim/issues).
+
 > Needs Contrepoint 1.0.2 or later: earlier apps have no Neovim support.
 
 ## Install
@@ -68,6 +71,17 @@ rest of a command are left alone). Any unambiguous start such as `:Contr` works 
 `:checkhealth contrepoint` checks the connection, the app it would start, the language servers, the trash tool and the
 terminal.
 
+### The project folder
+
+The app maps, plans in and changes files in one folder: Neovim's current folder (`:cd`, or the tab's `:tcd`), or the git
+root above it. Start Neovim in your project, or `:cd` into it (project plugins such as vim-rooter do that for you).
+
+Your home folder or a drive root is never used. Started there (`nvim C:\src\app\main.ts` from your home folder), the
+project comes from the current file: its language server's root, else the nearest `.git` or project file
+(`package.json`, `Cargo.toml`, `go.mod`, `*.sln`, ...); with neither, connecting refuses and asks you to `:cd` into
+your project. `root` in `setup()` picks the folder yourself. A `:cd` to another project while connected reconnects, and
+the app asks before it switches.
+
 ## Options
 
 ```lua
@@ -81,6 +95,7 @@ require("contrepoint").setup({
   wsl = "auto",               -- "auto" | "on" | "off": WSL mode, see below
   log_level = vim.log.levels.WARN,
   keys = { paste = "p", save = ":w", delete = "d" }, -- named in the app's hints; false: the app's OS keys
+  root = nil,                 -- the project folder, or a function returning it (nil: Neovim's folder, see above)
 })
 ```
 

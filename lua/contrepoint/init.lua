@@ -5,7 +5,7 @@ local state = require("contrepoint.state")
 
 local M = {}
 
-M.version = "0.1.0"
+M.version = "0.1.1"
 
 local reconnect_timer = nil
 local connecting = false
@@ -18,8 +18,9 @@ local function stopped()
   return shutting_down or state.user_disconnected
 end
 
+-- One line that never waits for Enter (a long vim.notify message would, and hold the event loop meanwhile).
 local function notify(msg, level)
-  vim.notify("Contrepoint: " .. msg, level or vim.log.levels.INFO)
+  require("contrepoint.notice").show("Contrepoint: " .. msg, level or vim.log.levels.INFO)
 end
 
 local function stop_reconnect()
@@ -53,6 +54,7 @@ on_closed = function(conn, reason)
   end
   state.conn = nil
   state.hello_done = false
+  state.project = nil
   require("contrepoint.events").disable()
   require("contrepoint.highlight").clear()
   require("contrepoint.focus").clear_title()
@@ -210,6 +212,17 @@ function M.connect(opts)
     return
   end
 
+  -- No project (Neovim's folder is the home folder or a drive root, and the file is in no project): no connection, so
+  -- the app is never handed the whole home folder.
+  local project, why = require("contrepoint.workspace").resolve()
+  if not project then
+    log.info("Not connecting: %s", why)
+    if not opts.quiet then
+      notify(why, vim.log.levels.WARN)
+    end
+    return
+  end
+
   if reason == "command" then
     state.reason = "command"
   end
@@ -277,6 +290,33 @@ function M.disconnect()
   end
 end
 
+--- Neovim's folder changed (:cd, :tcd, or a project plugin). The app learns its workspace in the hello, so a new
+--- project means a new session: the plugin reconnects and the app asks before it switches. A folder with no project
+--- (the home folder) leaves the session as it is. Window-local :lcd is not a project change; 'autochdir' neither.
+function M._on_dir_changed(scope)
+  if scope ~= "global" and scope ~= "tabpage" then
+    return
+  end
+  if not state.connected() or not state.hello_done or not state.project then
+    return
+  end
+  local workspace = require("contrepoint.workspace")
+  local project = workspace.resolve()
+  if not project then
+    log.info("Neovim's folder is now %s, which is no project; the app keeps %s", workspace.current_dir(), state.project.root)
+    return
+  end
+  if workspace.same(project, state.project) then
+    return
+  end
+  log.info("Neovim is now in %s: project %s, reconnecting", workspace.current_dir(), project.root)
+  notify("the project is now " .. project.root .. "; reconnecting")
+  M.disconnect()
+  vim.schedule(function()
+    M.connect({ reason = "startup", start = false, quiet = true })
+  end)
+end
+
 --- Asks the app to come forward (connecting first when needed).
 function M.focus_app()
   if state.connected() and state.hello_done then
@@ -332,6 +372,12 @@ function M.setup(opts)
   augroup = vim.api.nvim_create_augroup("contrepoint", { clear = true })
   vim.api.nvim_create_autocmd("ColorScheme", { group = augroup, callback = highlight.define_groups })
   vim.api.nvim_create_autocmd("VimLeavePre", { group = augroup, callback = M.shutdown })
+  vim.api.nvim_create_autocmd("DirChanged", {
+    group = augroup,
+    callback = function(ev)
+      M._on_dir_changed(ev.match)
+    end,
+  })
   require("contrepoint.disk").setup(augroup)
   if config.options.auto_connect then
     local function auto()

@@ -7,6 +7,7 @@ M.reason = "startup" ---@type "startup"|"command"
 M.app = nil ---@type { appVersion: string|nil, protocolVersion: integer|nil, appPid: integer|nil }|nil
 M.after_hello = {} ---@type fun()[]
 M.user_disconnected = false
+M.project = nil ---@type contrepoint.Project|nil The project the hello announced; the app keeps it until a reconnect.
 
 function M.connected()
   return M.conn ~= nil and not M.conn.closed

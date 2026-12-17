@@ -12,6 +12,7 @@
 ---@field log_level integer Messages at this level and above are shown with vim.notify.
 ---@field app_build "godot"|"wpf" The build :Contrepoint install downloads ("wpf": Windows only).
 ---@field keys table|false The keys the app names in its hints ({ paste, save, delete }); false: the app's OS defaults.
+---@field root string|fun():string|nil|nil The project folder, or a function returning it (nil: Neovim's folder, see workspace.lua).
 
 local M = {}
 
@@ -30,6 +31,7 @@ M.defaults = {
   log_level = vim.log.levels.WARN,
   keys = { paste = "p", save = ":w", delete = "d" },
   app_build = "godot",
+  root = nil,
 }
 
 ---@type contrepoint.Config

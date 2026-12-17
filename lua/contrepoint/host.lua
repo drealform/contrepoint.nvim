@@ -14,7 +14,7 @@ local log = require("contrepoint.log")
 
 local M = {}
 
-M.PLUGIN_VERSION = "0.1.0"
+M.PLUGIN_VERSION = "0.1.1"
 M.PROTOCOL_VERSION = 1
 
 -- VS Code's language ids where Neovim's filetype differs.
@@ -97,20 +97,13 @@ function M.document(buf)
   }
 end
 
---- The workspace: the git root above the current directory, else the current directory.
+--- The workspace the app has: the project announced in the hello (it stays until a reconnect), else the project now.
 function M.workspace()
-  local cwd = vim.fn.getcwd()
-  local root = cwd
-  local git = vim.fs.find(".git", { path = cwd, upward = true, limit = 1 })[1]
-  if git then
-    root = vim.fs.dirname(git)
+  local project = state.project or require("contrepoint.workspace").resolve()
+  if not project then
+    error(rpc.invalid_params("no project folder: :cd into your project"))
   end
-  local wire = paths.to_wire(root)
-  local name = vim.fs.basename(paths.normalize(root))
-  if name == nil or name == "" then
-    name = wire
-  end
-  return { roots = { wire }, name = name }
+  return require("contrepoint.workspace").to_workspace(project)
 end
 
 function M.title_marker(workspace)
@@ -219,7 +212,19 @@ H["editor/hello"] = function(params)
   if mismatch then
     log.warn(mismatch)
   end
-  local ws = M.workspace()
+  local workspace = require("contrepoint.workspace")
+  local project, why = workspace.resolve()
+  if not project then
+    -- :cd away from the project between the connect and the hello: the app gets no workspace, and is told why.
+    require("contrepoint.notice").show("Contrepoint: " .. why, vim.log.levels.WARN)
+    error(rpc.invalid_params(why))
+  end
+  state.project = project
+  if project.source == "language server" or project.source == "project marker" then
+    log.info("Project %s, from the open file's %s (Neovim is in %s)", project.root, project.source, workspace.current_dir())
+    require("contrepoint.notice").show("Contrepoint: project " .. project.root .. " (from the open file)", vim.log.levels.INFO)
+  end
+  local ws = workspace.to_workspace(project)
   local v = vim.version()
   local marker = M.title_marker(ws)
   local reason = state.reason or "startup"

@@ -23,6 +23,10 @@ the app; the plugin answers the app's editor protocol.
 
 Requires Neovim 0.10 or later.
 
+Beta: used daily on Windows and from WSL; on Linux and macOS it is checked by
+CI only. Report problems at
+https://github.com/drealform/contrepoint.nvim/issues
+
 ==============================================================================
 2. SETUP                                                    *contrepoint-setup*
 
@@ -39,6 +43,24 @@ but nothing connects on startup.
 
 The app has no installer of its own: |:Contrepoint| install downloads it, an
 editor extension's download is found, or set `app_path`.
+
+                                                        *contrepoint-project*
+The project is the folder the app maps, plans in and changes files in.
+Neovim has no project of its own: it is Neovim's current folder (the tab's
+|:tcd|, else |:cd|), or the git root above it. Start Neovim in your project,
+or |:cd| into it; project plugins (vim-rooter, project.nvim) and sessions do
+that for you.
+
+Your home folder or a drive root is never the project. Started there (for
+example `nvim C:\src\app\main.ts` from your home folder), the project comes
+from the current file instead: its language server's root, else the nearest
+.git or project file (package.json, Cargo.toml, go.mod, *.sln, ...). Neither
+found, |:Contrepoint| connect refuses and says to |:cd| into your project.
+Set `root` to choose the folder yourself.
+
+A |:cd| or |:tcd| to another project while connected reconnects, and the app
+asks before it switches. Window-local |:lcd| and 'autochdir' leave the
+project as it is.
 
 ==============================================================================
 3. COMMANDS                                              *contrepoint-commands*
@@ -111,6 +133,9 @@ lsp_timeout_ms        (default 10000) Longest wait for one language server
                       request.
 log_level             (default vim.log.levels.WARN) Log lines at this level
                       or above are also shown with |vim.notify()|.
+root                  (default nil) The project folder, or a function that
+                      returns it (nil: fall through to the usual rule). See
+                      |contrepoint-project|.
 keys                  (default { paste = "p", save = ":w", delete = "d" })
                       The keys the app names in its hints, e.g. "Paste to
                       apply (p)". Set a key to match your mappings; false

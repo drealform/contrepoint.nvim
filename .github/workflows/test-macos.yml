@@ -1,0 +1,30 @@
+name: test (macOS)
+
+# The macOS-only code (install's zip, the Finder trash, iTerm2 focus, the Unix socket) runs here. Its own workflow, not a
+# leg of test.yml: when GitHub finds no macOS machine the job is cancelled, which would fail test.yml's run and hold a
+# release. Intel, since Apple Silicon runners found no machine from 2026-12-15 on; the plugin is plain Lua.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: stable
+      - name: Unit tests
+        timeout-minutes: 5
+        run: nvim --headless -u NONE -l tests/run.lua
+      - name: End to end (WSL mode over TCP, a fake app)
+        timeout-minutes: 5
+        run: bash tests/e2e.sh

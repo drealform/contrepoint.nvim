@@ -1,0 +1,591 @@
+-- The editor/* request handlers: each answers one editor-protocol request from the app.
+local rpc = require("contrepoint.rpc")
+local paths = require("contrepoint.paths")
+local text = require("contrepoint.text")
+local events = require("contrepoint.events")
+local highlight = require("contrepoint.highlight")
+local diagnostics = require("contrepoint.diagnostics")
+local ui = require("contrepoint.ui")
+local trash = require("contrepoint.trash")
+local focus = require("contrepoint.focus")
+local lsp = require("contrepoint.lsp")
+local state = require("contrepoint.state")
+local log = require("contrepoint.log")
+
+local M = {}
+
+M.PLUGIN_VERSION = "0.1.0"
+M.PROTOCOL_VERSION = 1
+
+-- VS Code's language ids where Neovim's filetype differs.
+local language_ids = {
+  cs = "csharp",
+  sh = "shellscript",
+  bash = "shellscript",
+  zsh = "shellscript",
+  text = "plaintext",
+  [""] = "plaintext",
+  objc = "objective-c",
+  objcpp = "objective-cpp",
+  tex = "latex",
+  make = "makefile",
+  gitcommit = "git-commit",
+  gitrebase = "git-rebase",
+  jsonc = "jsonc",
+  cmake = "cmake",
+  dosbatch = "bat",
+  ps1 = "powershell",
+  vb = "vb",
+  fsharp = "fsharp",
+  razor = "razor",
+  sln = "sln",
+}
+
+function M.language_id(buf)
+  local ft = vim.bo[buf].filetype or ""
+  return language_ids[ft] or ft
+end
+
+-- ---------------------------------------------------------------------------------------------------------------
+-- Helpers
+-- ---------------------------------------------------------------------------------------------------------------
+
+local function need_string(params, key)
+  local v = params[key]
+  if type(v) ~= "string" or v == "" then
+    error(rpc.invalid_params(key .. " must be a non-empty string"))
+  end
+  return v
+end
+
+local function need_range(params, key)
+  local r = params[key]
+  local function pos_ok(p)
+    return type(p) == "table" and type(p.line) == "number" and type(p.character) == "number"
+  end
+  if type(r) ~= "table" or not pos_ok(r.start) or not pos_ok(r["end"]) then
+    error(rpc.invalid_params(key .. " must be a range"))
+  end
+  return r
+end
+
+local function opt_version(params, key)
+  local v = params[key]
+  if v == nil then
+    return nil
+  end
+  if type(v) ~= "number" then
+    error(rpc.invalid_params(key .. " must be a number"))
+  end
+  return v
+end
+
+local function null_or(v)
+  if v == nil then
+    return vim.NIL
+  end
+  return v
+end
+
+function M.document(buf)
+  return {
+    filePath = paths.of_buffer(buf),
+    text = text.doc_text(buf),
+    version = vim.api.nvim_buf_get_changedtick(buf),
+    languageId = M.language_id(buf),
+    isDirty = vim.bo[buf].modified,
+  }
+end
+
+--- The workspace: the git root above the current directory, else the current directory.
+function M.workspace()
+  local cwd = vim.fn.getcwd()
+  local root = cwd
+  local git = vim.fs.find(".git", { path = cwd, upward = true, limit = 1 })[1]
+  if git then
+    root = vim.fs.dirname(git)
+  end
+  local wire = paths.to_wire(root)
+  local name = vim.fs.basename(paths.normalize(root))
+  if name == nil or name == "" then
+    name = wire
+  end
+  return { roots = { wire }, name = name }
+end
+
+function M.title_marker(workspace)
+  workspace = workspace or M.workspace()
+  return "[Contrepoint:" .. (workspace.name or "") .. "]"
+end
+
+--- Makes a window on the file current: an existing one in this tab page, else the file window, else :drop.
+local function show(path)
+  local abs = paths.normalize(path)
+  local buf = paths.find_buffer(abs, false)
+  if buf then
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      if vim.api.nvim_win_get_buf(win) == buf then
+        vim.api.nvim_set_current_win(win)
+        return buf
+      end
+    end
+  end
+  local win = events.file_window()
+  if win and win ~= vim.api.nvim_get_current_win() then
+    vim.api.nvim_set_current_win(win)
+  end
+  vim.cmd("drop " .. vim.fn.fnameescape(abs))
+  return vim.api.nvim_get_current_buf()
+end
+
+local function visual_selection(win)
+  if win ~= vim.api.nvim_get_current_win() then
+    return nil
+  end
+  local mode = vim.fn.mode()
+  if mode ~= "v" and mode ~= "V" and mode ~= "\22" then
+    return nil
+  end
+  local a = vim.fn.getpos("v")
+  local b = vim.fn.getpos(".")
+  local sr, sc, er, ec = a[2] - 1, a[3] - 1, b[2] - 1, b[3] - 1
+  if sr > er or (sr == er and sc > ec) then
+    sr, sc, er, ec = er, ec, sr, sc
+  end
+  local buf = vim.api.nvim_win_get_buf(win)
+  local lines = vim.api.nvim_buf_get_lines(buf, sr, er + 1, false)
+  if mode == "V" then
+    -- whole lines, the last line ending included
+    local n = vim.api.nvim_buf_line_count(buf)
+    if er + 1 < n then
+      return { sr = sr, sc = 0, er = er + 1, ec = 0, mode = mode }
+    end
+    return { sr = sr, sc = 0, er = er, ec = #(lines[#lines] or ""), mode = mode }
+  end
+  -- inclusive end: take the whole last character
+  local last = lines[#lines] or ""
+  local ch = vim.fn.strpart(last, ec, 1, true)
+  local end_col = math.min(ec + math.max(#ch, 1), #last)
+  return { sr = sr, sc = sc, er = er, ec = end_col, mode = mode }
+end
+
+local function exit_visual()
+  local mode = vim.fn.mode()
+  if mode == "v" or mode == "V" or mode == "\22" then
+    vim.cmd("normal! \27")
+  end
+end
+
+-- ---------------------------------------------------------------------------------------------------------------
+-- Handlers
+-- ---------------------------------------------------------------------------------------------------------------
+
+local H = {}
+M.handlers = H
+
+--- The keys the app names in its hints (config `keys`): only non-empty strings, nil when none is left.
+function M.hint_keys()
+  local keys = require("contrepoint.config").options.keys
+  if type(keys) ~= "table" then
+    return nil
+  end
+  local out = {}
+  for _, name in ipairs({ "paste", "save", "delete" }) do
+    if type(keys[name]) == "string" and keys[name] ~= "" then
+      out[name] = keys[name]
+    end
+  end
+  return next(out) and out or nil
+end
+
+--- What to tell the user when the app speaks another editor protocol than this plugin, saying which side to update;
+--- nil when they match (or the app does not say).
+function M.protocol_mismatch(app_protocol, app_version)
+  if type(app_protocol) ~= "number" or app_protocol == M.PROTOCOL_VERSION then
+    return nil
+  end
+  local app = "The Contrepoint app" .. (type(app_version) == "string" and (" " .. app_version) or "")
+  if app_protocol > M.PROTOCOL_VERSION then
+    return string.format("%s speaks editor protocol %d, newer than this plugin's %d: update the plugin "
+      .. "(:Lazy update, or your plugin manager's update). Some features may fail until then.", app, app_protocol, M.PROTOCOL_VERSION)
+  end
+  return string.format("%s speaks editor protocol %d, older than this plugin's %d: run :Contrepoint install to "
+    .. "update the app, then restart it. Some features may fail until then.", app, app_protocol, M.PROTOCOL_VERSION)
+end
+
+H["editor/hello"] = function(params)
+  state.app = { appVersion = params.appVersion, protocolVersion = params.protocolVersion, appPid = params.appPid }
+  local mismatch = M.protocol_mismatch(params.protocolVersion, params.appVersion)
+  if mismatch then
+    log.warn(mismatch)
+  end
+  local ws = M.workspace()
+  local v = vim.version()
+  local marker = M.title_marker(ws)
+  local reason = state.reason or "startup"
+  state.reason = "startup"
+  local answer = {
+    protocolVersion = M.PROTOCOL_VERSION,
+    hostKind = "neovim",
+    hostName = "Neovim",
+    hostVersion = string.format("%d.%d.%d", v.major, v.minor, v.patch),
+    pluginVersion = M.PLUGIN_VERSION,
+    pid = vim.uv.os_getpid(),
+    workspace = ws,
+    capabilities = {
+      decorations = true,
+      diffView = true,
+      reliableSaveSignal = true,
+      problemsPush = true,
+      diagnosticsForUnopenedFiles = false,
+      windowReload = false,
+      clipboardPaste = true,
+    },
+    reveal = true,
+    reason = reason,
+    titleMarker = marker,
+    keys = M.hint_keys(),
+  }
+  vim.schedule(function()
+    state.hello_done = true
+    focus.set_title(marker)
+    local queued = state.after_hello
+    state.after_hello = {}
+    for _, fn in ipairs(queued) do
+      pcall(fn)
+    end
+  end)
+  return answer
+end
+
+H["editor/getWorkspace"] = function()
+  return M.workspace()
+end
+
+H["editor/getOpenDocument"] = function(params)
+  local buf = paths.find_buffer(need_string(params, "filePath"), true)
+  return buf and M.document(buf) or vim.NIL
+end
+
+H["editor/isOpen"] = function(params)
+  local buf = paths.find_buffer(need_string(params, "filePath"), true)
+  return buf ~= nil and #vim.fn.win_findbuf(buf) > 0
+end
+
+H["editor/getActiveEditor"] = function()
+  local win = events.file_window()
+  if not win then
+    return vim.NIL
+  end
+  local buf = vim.api.nvim_win_get_buf(win)
+  local cursor = vim.api.nvim_win_get_cursor(win)
+  local row, col = cursor[1] - 1, cursor[2]
+  local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+  local selected = ""
+  local sel = visual_selection(win)
+  if sel then
+    local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    selected = text.text_between(lines, sel.sr, sel.sc, sel.er, sel.ec, text.line_ending(buf))
+  end
+  return {
+    document = M.document(buf),
+    cursor = { line = row, character = text.byte_to_utf16(line, col) },
+    selectedText = selected,
+    lineCount = text.line_count(buf),
+  }
+end
+
+H["editor/showDocument"] = function(params)
+  local path = need_string(params, "filePath")
+  local ok, buf = pcall(show, path)
+  if not ok then
+    error(rpc.error(rpc.INTERNAL_ERROR, "Could not open " .. path .. ": " .. tostring(buf)))
+  end
+  return M.document(buf)
+end
+
+H["editor/select"] = function(params)
+  local path = need_string(params, "filePath")
+  local range = need_range(params, "range")
+  local ok, buf = pcall(show, path)
+  if not ok then
+    error(rpc.error(rpc.INTERNAL_ERROR, "Could not open " .. path .. ": " .. tostring(buf)))
+  end
+  local win = vim.api.nvim_get_current_win()
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local eol = text.final_eol(buf)
+  local n = #lines
+  local function clamp(p)
+    local r, c = text.to_byte_pos(lines, eol, p)
+    if not r then
+      r = math.max(math.min(p.line, n - 1), 0)
+      c = #lines[r + 1]
+    end
+    if r >= n then
+      r, c = n - 1, #lines[n]
+    end
+    return r, c
+  end
+  local sr, sc = clamp(range.start)
+  local er, ec = clamp(range["end"])
+  exit_visual()
+  if sr == er and sc == ec then
+    vim.api.nvim_win_set_cursor(win, { sr + 1, sc })
+  else
+    -- Visual selection with an inclusive end: step back to the last selected character.
+    if ec == 0 and er > sr then
+      er = er - 1
+      ec = math.max(#lines[er + 1] - 1, 0)
+    else
+      local prefix = lines[er + 1]:sub(1, ec)
+      local last_start = vim.fn.byteidx(prefix, math.max(vim.fn.strchars(prefix) - 1, 0))
+      ec = math.max(last_start, 0)
+    end
+    vim.api.nvim_buf_set_mark(buf, "<", sr + 1, sc, {})
+    vim.api.nvim_buf_set_mark(buf, ">", er + 1, ec, {})
+    vim.api.nvim_win_set_cursor(win, { sr + 1, sc })
+    vim.cmd("normal! gv")
+  end
+  vim.cmd("normal! zz")
+  return vim.NIL
+end
+
+H["editor/getDirtyFiles"] = function()
+  local out = {}
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buf) and paths.is_file_buffer(buf) and vim.bo[buf].modified then
+      out[#out + 1] = paths.of_buffer(buf)
+    end
+  end
+  return out
+end
+
+local function write_buffer(buf)
+  local ok, err = pcall(vim.api.nvim_buf_call, buf, function()
+    vim.cmd("silent write")
+  end)
+  if not ok then
+    log.warn("Could not save %s: %s", vim.api.nvim_buf_get_name(buf), tostring(err))
+    return false
+  end
+  return not vim.bo[buf].modified
+end
+
+H["editor/saveAll"] = function()
+  local all = true
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buf) and paths.is_file_buffer(buf) and vim.bo[buf].modified then
+      if not write_buffer(buf) then
+        all = false
+      end
+    end
+  end
+  return all
+end
+
+H["editor/applyEdit"] = function(params)
+  local path = need_string(params, "filePath")
+  local range = need_range(params, "range")
+  if type(params.text) ~= "string" then
+    error(rpc.invalid_params("text must be a string"))
+  end
+  if type(params.expectedVersion) ~= "number" then
+    error(rpc.invalid_params("expectedVersion must be a number"))
+  end
+  local buf = paths.find_buffer(path, true)
+  if not buf then
+    return vim.NIL
+  end
+  return null_or(text.apply_edit(buf, range, params.text, params.expectedVersion))
+end
+
+H["editor/saveDocument"] = function(params)
+  local buf = paths.find_buffer(need_string(params, "filePath"), true)
+  local expected = opt_version(params, "expectedVersion")
+  if not buf then
+    return false
+  end
+  if expected and vim.api.nvim_buf_get_changedtick(buf) ~= expected then
+    return false
+  end
+  return write_buffer(buf)
+end
+
+H["editor/reloadFromDisk"] = function(params)
+  local buf = paths.find_buffer(need_string(params, "filePath"), true)
+  local expected = opt_version(params, "expectedVersion")
+  if not buf then
+    return false
+  end
+  if expected and vim.api.nvim_buf_get_changedtick(buf) ~= expected then
+    return false
+  end
+  local ok, err = pcall(vim.api.nvim_buf_call, buf, function()
+    vim.cmd("silent edit!")
+  end)
+  if not ok then
+    log.warn("Could not reload %s: %s", vim.api.nvim_buf_get_name(buf), tostring(err))
+    return false
+  end
+  return true
+end
+
+H["editor/replaceSelection"] = function(params)
+  if type(params.text) ~= "string" then
+    error(rpc.invalid_params("text must be a string"))
+  end
+  local win = events.file_window()
+  if not win then
+    return false
+  end
+  local buf = vim.api.nvim_win_get_buf(win)
+  if not vim.bo[buf].modifiable then
+    return false
+  end
+  local new = text.split_lines(params.text)
+  local sel = visual_selection(win)
+  text.break_undo(buf)
+  local ok, err = pcall(function()
+    if sel then
+      exit_visual()
+      vim.api.nvim_buf_set_text(buf, sel.sr, sel.sc, sel.er, sel.ec, new)
+    else
+      local c = vim.api.nvim_win_get_cursor(win)
+      vim.api.nvim_buf_set_text(buf, c[1] - 1, c[2], c[1] - 1, c[2], new)
+    end
+  end)
+  text.break_undo(buf)
+  if not ok then
+    log.warn("replaceSelection failed: %s", tostring(err))
+    return false
+  end
+  return true
+end
+
+H["editor/setHighlight"] = function(params)
+  local path = need_string(params, "filePath")
+  local range = params.range
+  if range ~= nil then
+    range = need_range(params, "range")
+  end
+  local kind = params.kind == "delete" and "delete" or "change"
+  local buf = paths.find_buffer(path, true)
+  if not buf or range == nil then
+    highlight.clear()
+  else
+    highlight.set(buf, range, kind)
+  end
+  return vim.NIL
+end
+
+H["editor/clearHighlights"] = function()
+  highlight.clear()
+  return vim.NIL
+end
+
+H["editor/setClipboard"] = function(params)
+  if type(params.text) ~= "string" then
+    error(rpc.invalid_params("text must be a string"))
+  end
+  -- Registers hold lines split at `\n` only: a `\r` kept from `\r\n` would end up inside each pasted line, and a dos
+  -- buffer would then write it as `\r\r\n`. The buffer adds its own line endings; the clipboard tool adds Windows'.
+  local lines = text.split_lines(params.text)
+  if vim.fn.has("clipboard") == 1 then
+    pcall(vim.fn.setreg, "+", lines, "v")
+  end
+  vim.fn.setreg('"', lines, "v")
+  return vim.NIL
+end
+
+H["editor/showMessage"] = function(params)
+  ui.show_message(params.message, params.isWarning == true)
+  return vim.NIL
+end
+
+H["editor/confirm"] = function(params, reply)
+  ui.confirm(tostring(params.question or ""), params.confirmLabel, params.declineLabel, function(yes)
+    reply(yes)
+  end)
+  return rpc.ASYNC
+end
+
+H["editor/moveToTrash"] = function(params, reply)
+  trash.move_to_trash(need_string(params, "filePath"), function(ok)
+    reply(ok)
+  end)
+  return rpc.ASYNC
+end
+
+H["editor/getDocumentSymbols"] = function(params, reply)
+  lsp.document_symbols(need_string(params, "filePath"), function(symbols)
+    reply(null_or(symbols))
+  end)
+  return rpc.ASYNC
+end
+
+H["editor/findReferences"] = function(params, reply)
+  local symbol = need_string(params, "symbol")
+  lsp.find_references(symbol, params.maxSites, function(sites)
+    reply(null_or(sites))
+  end)
+  return rpc.ASYNC
+end
+
+H["editor/findReferencesInFile"] = function(params, reply)
+  local path = need_string(params, "filePath")
+  local symbol_path = need_string(params, "symbolPath")
+  lsp.find_references_in_file(path, symbol_path, params.maxSites, function(sites)
+    reply(null_or(sites))
+  end)
+  return rpc.ASYNC
+end
+
+H["editor/getProblems"] = function()
+  return diagnostics.all()
+end
+
+H["editor/getFileDiagnostics"] = function(params)
+  return diagnostics.for_file(need_string(params, "filePath"))
+end
+
+H["editor/findDeclarationFiles"] = function(params, reply)
+  lsp.find_declaration_files(need_string(params, "name"), function(files)
+    reply(null_or(files))
+  end)
+  return rpc.ASYNC
+end
+
+H["editor/showDiff"] = function(params)
+  local left = need_string(params, "leftPath")
+  local right = need_string(params, "rightPath")
+  local ok, err = pcall(ui.show_diff, left, right, params.title, params.leftLabel, params.rightLabel)
+  if not ok then
+    error(rpc.error(rpc.INTERNAL_ERROR, "Could not open the diff: " .. tostring(err)))
+  end
+  return vim.NIL
+end
+
+H["editor/watchDocuments"] = function(params)
+  local list = params.filePaths
+  if list ~= nil and type(list) ~= "table" then
+    error(rpc.invalid_params("filePaths must be an array"))
+  end
+  events.set_watched(list or {})
+  return vim.NIL
+end
+
+H["editor/reveal"] = function(params, reply)
+  focus.reveal(params.deadlineMs, function(ok)
+    reply(ok)
+  end)
+  return rpc.ASYNC
+end
+
+--- Every method this plugin answers (for tests and :checkhealth).
+function M.methods()
+  local out = vim.tbl_keys(H)
+  table.sort(out)
+  return out
+end
+
+return M

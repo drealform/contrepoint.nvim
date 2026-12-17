@@ -1,0 +1,28 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, nvim: stable }
+          - { os: ubuntu-latest, nvim: v0.10.4 }   # the oldest Neovim the README promises
+          - { os: macos-latest, nvim: stable }
+          - { os: windows-latest, nvim: stable }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: ${{ matrix.nvim }}
+      - name: Unit tests
+        run: nvim --headless -u NONE -l tests/run.lua
+      - name: End to end (WSL mode over TCP, a fake app)
+        if: runner.os != 'Windows'
+        run: bash tests/e2e.sh

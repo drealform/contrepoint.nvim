@@ -1,0 +1,171 @@
+*contrepoint.txt*  Neovim plugin for the Contrepoint app
+
+==============================================================================
+CONTENTS                                                 *contrepoint-contents*
+
+  1. Introduction ............................ |contrepoint-intro|
+  2. Setup ................................... |contrepoint-setup|
+  3. Commands ................................ |contrepoint-commands|
+  4. Options ................................. |contrepoint-options|
+  5. Highlights .............................. |contrepoint-highlights|
+  6. Language servers ........................ |contrepoint-lsp|
+  7. WSL ..................................... |contrepoint-wsl|
+  8. Focus ................................... |contrepoint-focus|
+  9. Lua API ................................. |contrepoint-api|
+
+==============================================================================
+1. INTRODUCTION                                             *contrepoint-intro*
+
+contrepoint.nvim connects Neovim to the Contrepoint app. The app reads your
+buffers, opens and selects code, applies its changes (each one undo step,
+never saved for you), shows diffs and follows your edits. All logic runs in
+the app; the plugin answers the app's editor protocol.
+
+Requires Neovim 0.10 or later.
+
+==============================================================================
+2. SETUP                                                    *contrepoint-setup*
+
+lazy.nvim: >lua
+    { "drealform/contrepoint.nvim", version = "*", opts = {} }
+<
+vim.pack (Neovim 0.12): >lua
+    vim.pack.add({ { src = "https://github.com/drealform/contrepoint.nvim",
+                     version = vim.version.range("*") } })
+    require("contrepoint").setup({})
+<
+Without setup() the |:Contrepoint| command still works, with the defaults,
+but nothing connects on startup.
+
+The app has no installer of its own: |:Contrepoint| install downloads it, an
+editor extension's download is found, or set `app_path`.
+
+==============================================================================
+3. COMMANDS                                              *contrepoint-commands*
+
+                                                                *:Contrepoint*
+:Contrepoint connect      Connect to the app. When it is not running and
+                          'start_app' is on, start the installed app and wait
+                          for it (up to 20 s). When already connected, ask the
+                          app to attach to this Neovim.
+:Contrepoint focus        Bring the app forward (connecting, and starting
+                          it, first if needed).
+:Contrepoint install      Download the app from the newest release of
+                          drealform/contrepoint, after asking: the Godot
+                          build for this system (or with `app_build` "wpf",
+                          the Windows WPF build). Its SHA-256 is checked
+                          against the release's manifest before it is kept.
+                          It goes to %LOCALAPPDATA%\Contrepoint\Neovim on
+                          Windows and from WSL (the Windows app), else
+                          stdpath("data")/contrepoint. Needs curl and tar.
+                          Run it again to update: a newer release goes
+                          beside the old one, which is then removed unless
+                          its app is running. When the app and the plugin
+                          speak different protocol versions, connecting
+                          says which one to update.
+:Contrepoint disconnect   End the session. Nothing reconnects until the next
+                          connect.
+:Contrepoint status       Show the connection.
+:Contrepoint log          Show the plugin's log in a scratch buffer.
+
+                                               *:contrepoint* *:cpoint*
+:contrepoint and :cpoint, typed as the first word of a command line, become
+:Contrepoint (command-line abbreviations: a user command must start with a
+capital). Searches and the rest of a command line are left alone.
+
+|:checkhealth| contrepoint checks Neovim's version, the connection, the
+language servers, the trash tool and the terminal.
+
+==============================================================================
+4. OPTIONS                                                *contrepoint-options*
+
+Pass them to setup(): >lua
+    require("contrepoint").setup({ auto_connect = true })
+<
+auto_connect          (default false) Also connect on startup when the app
+                      is running, and retry every `reconnect_interval_ms`
+                      (default 5000; 0 never) until it is. It never starts
+                      the app: |:Contrepoint| connect does. Off, nothing
+                      connects until you run :Contrepoint connect.
+app_path              (default nil) The app's executable. When nil, the
+                      newest app |:Contrepoint| install put in place, or on
+                      Windows (and from WSL) one the Visual Studio
+                      extension downloaded. Nothing downloads on its own.
+app_build             (default "godot") What |:Contrepoint| install
+                      downloads: "godot", or "wpf" (Windows only).
+start_app             (default true) |:Contrepoint| connect starts the app
+                      when it is not running.
+pipe_name             (default "ContrepointEditor") The app's editor pipe.
+                      An isolated app profile uses its Hands pipe name plus
+                      ".editor".
+set_title             (default true) Keep 'title' on and add the workspace
+                      marker to 'titlestring' while connected, so the app
+                      finds this window. Your 'titlestring' is kept.
+wsl                   (default "auto") "on", "off", or "auto": WSL mode when
+                      $WSL_DISTRO_NAME is set. See |contrepoint-wsl|.
+wsl_discovery_dir     (default nil) Where the WSL discovery file goes;
+                      %LOCALAPPDATA%\Contrepoint\wsl when nil. For an app
+                      started with --profile-root <root>, use that profile's
+                      folder: <root>\Contrepoint\wsl, as a WSL path.
+lsp_timeout_ms        (default 10000) Longest wait for one language server
+                      request.
+log_level             (default vim.log.levels.WARN) Log lines at this level
+                      or above are also shown with |vim.notify()|.
+keys                  (default { paste = "p", save = ":w", delete = "d" })
+                      The keys the app names in its hints, e.g. "Paste to
+                      apply (p)". Set a key to match your mappings; false
+                      sends none and the app names its OS's usual keys.
+
+==============================================================================
+5. HIGHLIGHTS                                          *contrepoint-highlights*
+
+ContrepointChange     The code the armed change replaces, or the line an
+                      insertion goes to. Links to DiffChange.
+ContrepointDelete     The code the armed change removes. Links to
+                      DiffDelete.
+
+==============================================================================
+6. LANGUAGE SERVERS                                           *contrepoint-lsp*
+
+Symbols, references and declaration files come from |vim.lsp|: the attached
+servers' documentSymbol, workspace/symbol and references. Without a server
+the app gets "unresolved" answers. For C#, roslyn.nvim gives the server VS
+Code uses.
+
+==============================================================================
+7. WSL                                                        *contrepoint-wsl*
+
+Inside WSL, with the app on Windows, :Contrepoint connect makes the plugin
+listen on 127.0.0.1 at a port the system picks, and writes a discovery file with that port and a
+random token to %LOCALAPPDATA%\Contrepoint\wsl in your Windows profile
+(found through cmd.exe and wslpath). The app connects and sends the token
+first; a connection without it is closed. The file is removed when Neovim
+exits.
+
+This needs WSL's localhost forwarding (on by default, in NAT and mirrored
+networking). Machines where it is off or blocked by a firewall policy are
+not supported.
+
+==============================================================================
+8. FOCUS                                                    *contrepoint-focus*
+
+When the app brings Neovim forward it raises the terminal window (found by
+the title marker), then asks the plugin to select its own tab or pane:
+
+  tmux              select-window and select-pane on $TMUX_PANE
+  WezTerm           wezterm cli activate-pane --pane-id $WEZTERM_PANE
+  kitty             kitty @ focus-window (needs remote control,
+                    $KITTY_LISTEN_ON)
+  iTerm2            AppleScript selecting $ITERM_SESSION_ID
+  Windows Terminal  nothing: a tab cannot be selected from outside
+
+==============================================================================
+9. LUA API                                                    *contrepoint-api*
+
+require("contrepoint").setup({opts})      Configure, and connect on startup.
+require("contrepoint").connect({opts})    Like |:Contrepoint| connect.
+require("contrepoint").disconnect()       Like |:Contrepoint| disconnect.
+require("contrepoint").focus_app()        Like |:Contrepoint| focus.
+require("contrepoint").status()           The connection, as a string.
+
+ vim:tw=78:ts=8:ft=help:norl:

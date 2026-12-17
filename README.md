@@ -6,8 +6,7 @@ the logic runs in the app; the plugin only answers the app's editor protocol.
 
 Requires Neovim 0.10 or later and the Contrepoint app. No other dependencies.
 
-> The Contrepoint app is not publicly released yet. Until it is, `:Contrepoint install` finds no release to download,
-> and this plugin has no tagged version.
+> Needs Contrepoint 1.0.2 or later: earlier apps have no Neovim support.
 
 ## Install
 

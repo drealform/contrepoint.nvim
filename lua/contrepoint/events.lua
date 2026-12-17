@@ -13,7 +13,7 @@ M.enabled = false
 M.gen = 0 -- attachments from an older generation detach themselves
 M.watched = {} ---@type table<string, boolean> path keys
 M.attached = {} ---@type table<integer, integer> buf -> generation
-M.shadow = {} ---@type table<integer, string[]> watched buffers' lines before the next change
+M.shadow = {} ---@type table<integer, string[]> watched buffers' lines as last sent (or since watched)
 M.pending_changed = {} ---@type table<integer, boolean>
 M.last_active = nil
 M.last_file_win = nil
@@ -114,10 +114,13 @@ end
 -- delete and then an insert, and the app must see the paste as one replacement, as other editors report it. A batch
 -- keeps the lines before its first change and how many bytes no change of it touched at either end; the edit sent is
 -- everything between them, so it is as wide as the changes (a paste stays whole, never trimmed to a smaller diff).
-M.batch = {} ---@type table<integer, { old: string[], head: integer, tail: integer }>
+-- `len` is the buffer's byte length after the batch's changes so far, kept from the byte counts Neovim reports, so a
+-- change costs the same in a large file as in a small one: the buffer is read once per send (flush_queue), not once
+-- per change (a :%s over a large file makes one change per line).
+M.batch = {} ---@type table<integer, { old: string[], head: integer, tail: integer, len: integer }>
 local flush_scheduled = false
 
-local function on_bytes(_, buf, _, _, _, start_byte, _, _, old_bytes, _, _, _)
+local function on_bytes(_, buf, _, _, _, start_byte, _, _, old_bytes, _, _, new_bytes)
   if not M.enabled or M.attached[buf] == nil then
     return true
   end
@@ -129,20 +132,36 @@ local function on_bytes(_, buf, _, _, _, start_byte, _, _, old_bytes, _, _, _)
     debounce("changed", flush_changed)
     return
   end
-  local new_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-  local old = M.shadow[buf] or new_lines
   local batch = M.batch[buf]
   if not batch then
-    batch = { old = old, head = math.huge, tail = math.huge }
+    local old = M.shadow[buf]
+    local len
+    if old then
+      len = byte_length(old)
+    else
+      -- Not followed since it was last sent (not expected for a watched buffer): its text now, the change already in.
+      old = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+      len = byte_length(old) - new_bytes + old_bytes
+    end
+    batch = { old = old, head = math.huge, tail = math.huge, len = len }
     M.batch[buf] = batch
   end
   batch.head = math.min(batch.head, start_byte)
-  batch.tail = math.min(batch.tail, math.max(byte_length(old) - start_byte - old_bytes, 0))
-  M.shadow[buf] = new_lines
+  -- batch.len is the length before this change: the bytes after the changed part are untouched at the end.
+  batch.tail = math.min(batch.tail, math.max(batch.len - start_byte - old_bytes, 0))
+  batch.len = batch.len - old_bytes + new_bytes
   if not flush_scheduled then
     flush_scheduled = true
     vim.schedule(M.flush_queue)
   end
+end
+
+--- True when `head` bytes at the start and `tail` at the end are the same in both texts (each line plus a newline).
+local function ends_unchanged(old_lines, new_lines, head, tail)
+  local old_s = table.concat(old_lines, "\n") .. "\n"
+  local new_s = table.concat(new_lines, "\n") .. "\n"
+  return old_s:sub(1, head) == new_s:sub(1, head)
+    and (tail == 0 or old_s:sub(#old_s - tail + 1) == new_s:sub(#new_s - tail + 1))
 end
 
 --- The batch's one edit, in the text before it: from the first byte any change touched to the last.
@@ -151,6 +170,12 @@ function M.batch_edit(buf, batch, new_lines)
   local old_len, new_len = byte_length(old_lines), byte_length(new_lines)
   local head = math.min(batch.head, old_len, new_len)
   local tail = math.min(batch.tail, old_len - head, new_len - head)
+  -- The ends come from Neovim's byte counts, not from the text (on_bytes reads no text). Where the counts and the
+  -- text disagree (an emptied buffer is one line, yet reported as 0 bytes), the whole text is the edit: always right.
+  if not ends_unchanged(old_lines, new_lines, head, tail) then
+    log.debug("A change's byte counts did not match the text; sending the whole text as the edit")
+    head, tail = 0, 0
+  end
   local sr, sc = position_of(old_lines, head)
   local er, ec = position_of(old_lines, old_len - tail)
   local nsr, nsc = position_of(new_lines, head)
@@ -168,8 +193,10 @@ function M.flush_queue()
   local batches = M.batch
   M.batch = {}
   for buf, batch in pairs(batches) do
-    if vim.api.nvim_buf_is_valid(buf) then
-      local new_lines = M.shadow[buf] or vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    -- Not for a buffer unloaded or closed meanwhile: editor/documentClosed may have gone out already.
+    if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_is_loaded(buf) and not M.closed_sent[buf] then
+      local new_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+      M.shadow[buf] = new_lines
       state.notify("editor/documentChanged", {
         filePath = paths.of_buffer(buf),
         version = vim.api.nvim_buf_get_changedtick(buf),
@@ -216,6 +243,7 @@ end
 local function on_detach(_, buf)
   M.attached[buf] = nil
   M.shadow[buf] = nil
+  M.batch[buf] = nil
 end
 
 --- Follows a file buffer's changes (once per generation).
@@ -273,6 +301,7 @@ function M.set_watched(file_paths)
         M.attach(buf)
       else
         M.shadow[buf] = nil
+        M.batch[buf] = nil -- no longer watched: its pending edit is not sent
       end
     end
   end
@@ -299,6 +328,7 @@ local function on_closed(buf)
   end
   M.closed_sent[buf] = true
   M.shadow[buf] = nil
+  M.batch[buf] = nil
   M.pending_changed[buf] = nil
   if M.last_active == buf then
     M.last_active = nil

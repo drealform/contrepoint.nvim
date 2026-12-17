@@ -101,6 +101,135 @@ T.test("changes at different moments are sent apart, each in the text before it,
   stop()
 end)
 
+T.test("random edits in moments: each edit sent, applied to the app's text, gives the buffer's text", function()
+  local buf, path = T.file("w_random.txt", "héllo wörld\n😀 two 😀\nthree\nfour\nfive\nsix\n")
+  local sent = fake_session()
+  host.handlers["editor/watchDocuments"]({ filePaths = { path } })
+  local doc = text.doc_text(buf)
+  -- A fixed sequence (the same every run), so a failure is reproducible.
+  local seed = 7
+  local function rand(n)
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return seed % n + 1
+  end
+  local ops = {
+    function() vim.cmd("normal! " .. rand(3) .. "G0iΩx") end,
+    function() vim.cmd("normal! " .. rand(4) .. "Gdd") end,
+    function() vim.cmd("normal! " .. rand(3) .. "GA 😀é") end,
+    function() vim.cmd("silent! %s/o/0/g") end,
+    function() vim.cmd("normal! ggOnew line") end,
+    function() vim.fn.setreg("a", "p1\np2\n", "l"); vim.cmd('normal! ' .. rand(3) .. 'G"ap') end,
+    function() vim.cmd("normal! " .. rand(3) .. "GJ") end,
+    function() vim.cmd("normal! Gx") end,
+  }
+  local count = 0
+  for _ = 1, 25 do
+    -- One to three changes in one moment, then the moment ends (the flush runs on the main loop).
+    for _ = 1, rand(3) do
+      if vim.api.nvim_buf_line_count(buf) < 3 then
+        vim.api.nvim_buf_set_lines(buf, -1, -1, false, { "more ü", "lines 😀" })
+      end
+      ops[rand(#ops)]()
+    end
+    local before = count
+    T.wait(function()
+      return #of(sent, "editor/documentChanged") > before
+    end, 2000, "the moment is sent")
+    local changes = of(sent, "editor/documentChanged")
+    for i = before + 1, #changes do
+      local c = changes[i].params
+      T.eq(1, #c.edits)
+      doc = apply_to(doc, c.edits[1])
+      T.eq(c.text, doc, "edit " .. i .. " applied to the app's text")
+    end
+    count = #changes
+  end
+  T.eq(text.doc_text(buf), doc)
+  stop()
+end)
+
+T.test("emptying a watched buffer and filling it again, in one moment or apart, still sends edits that apply", function()
+  local buf, path = T.file("w_empty.txt", "one\ntwo é\nthree\n")
+  local sent = fake_session()
+  host.handlers["editor/watchDocuments"]({ filePaths = { path } })
+  local doc = text.doc_text(buf)
+  local function moment(fn)
+    local before = #of(sent, "editor/documentChanged")
+    fn()
+    T.wait(function()
+      return #of(sent, "editor/documentChanged") > before
+    end, 2000, "the moment is sent")
+    for _, c in ipairs(vim.list_slice(of(sent, "editor/documentChanged"), before + 1)) do
+      doc = apply_to(doc, c.params.edits[1])
+      T.eq(c.params.text, doc)
+    end
+  end
+  -- An emptied buffer is one empty line, which Neovim reports as no bytes: the count and the text disagree.
+  moment(function()
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "a", "b 😀" })
+    vim.cmd("normal! GAz")
+  end)
+  moment(function()
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
+  end)
+  moment(function()
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "x" })
+  end)
+  T.eq(text.doc_text(buf), doc)
+  stop()
+end)
+
+T.test("an edit right before the buffer closes is not sent after editor/documentClosed", function()
+  local buf, path = T.file("w_close.txt", "one\n")
+  local sent = fake_session()
+  host.handlers["editor/watchDocuments"]({ filePaths = { path } })
+  vim.cmd("normal! Ax")
+  vim.cmd("bwipeout! " .. buf)
+  vim.wait(200)
+  local order = vim.tbl_map(function(m)
+    return m.method
+  end, vim.tbl_filter(function(m)
+    return m.method == "editor/documentChanged" or m.method == "editor/documentClosed"
+  end, sent))
+  T.eq("editor/documentClosed", order[#order], vim.inspect(order))
+  stop()
+end)
+
+T.test("a substitution over a large watched file reads the buffer once per send, not once per changed line", function()
+  local lines = {}
+  for i = 1, 3000 do
+    lines[i] = "local value_" .. i .. " = old_name(" .. i .. ")"
+  end
+  local buf, path = T.file("w_large.lua", table.concat(lines, "\n") .. "\n")
+  local sent = fake_session()
+  host.handlers["editor/watchDocuments"]({ filePaths = { path } })
+  local doc = text.doc_text(buf)
+
+  local real = vim.api.nvim_buf_get_lines
+  local whole_reads = 0
+  vim.api.nvim_buf_get_lines = function(b, s, e, strict)
+    if b == buf and s == 0 and e == -1 then
+      whole_reads = whole_reads + 1
+    end
+    return real(b, s, e, strict)
+  end
+  local ok, err = pcall(function()
+    vim.cmd("silent %s/old_name/new_name/")
+    T.wait(function()
+      return #of(sent, "editor/documentChanged") >= 1
+    end, 5000, "the substitution is sent")
+  end)
+  vim.api.nvim_buf_get_lines = real
+  assert(ok, err)
+
+  local changes = of(sent, "editor/documentChanged")
+  T.eq(1, #changes, "one send for the whole substitution")
+  T.ok(whole_reads <= 3, "whole-buffer reads: " .. whole_reads .. " (was one per changed line)")
+  T.eq(changes[1].params.text, apply_to(doc, changes[1].params.edits[1]))
+  stop()
+end)
+
 T.test("a visual p over several lines reaches the app as one edit holding the whole pasted code", function()
   local old = "export function total(items: number[]): number {\n  let sum = 0;\n  return sum;\n}\n"
   local buf, path = T.file("w4.ts", old)

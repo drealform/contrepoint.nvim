@@ -10,6 +10,13 @@ M.version = "0.1.0"
 local reconnect_timer = nil
 local connecting = false
 local augroup = nil
+-- Set once Neovim is exiting: nothing may schedule a reconnect after that (until an explicit connect).
+local shutting_down = false
+
+--- True when no connection should be made now: the user disconnected, or Neovim is exiting.
+local function stopped()
+  return shutting_down or state.user_disconnected
+end
 
 local function notify(msg, level)
   vim.notify("Contrepoint: " .. msg, level or vim.log.levels.INFO)
@@ -50,7 +57,7 @@ on_closed = function(conn, reason)
   require("contrepoint.highlight").clear()
   require("contrepoint.focus").clear_title()
   log.info("Disconnected from the app (%s)", tostring(reason))
-  if not config.is_wsl() and not state.user_disconnected and config.options.auto_connect then
+  if not config.is_wsl() and not stopped() and config.options.auto_connect then
     M._schedule_reconnect()
   end
 end
@@ -97,6 +104,12 @@ try_pipe = function(cb)
       cb(false)
       return
     end
+    if stopped() then
+      -- disconnected (or exiting) while the pipe was connecting
+      pipe:close()
+      cb(false)
+      return
+    end
     if state.connected() then
       pipe:close()
       cb(true)
@@ -109,13 +122,13 @@ end
 
 function M._schedule_reconnect()
   local interval = config.options.reconnect_interval_ms or 0
-  if interval <= 0 or reconnect_timer then
+  if interval <= 0 or reconnect_timer or stopped() then
     return
   end
   reconnect_timer = vim.uv.new_timer()
   reconnect_timer:start(interval, interval, function()
     vim.schedule(function()
-      if state.connected() or state.user_disconnected then
+      if state.connected() or stopped() then
         stop_reconnect()
         return
       end
@@ -124,11 +137,18 @@ function M._schedule_reconnect()
   end)
 end
 
+--- Tries the pipe every half second until connected (`cb(true)`) or the deadline (`cb(false)`); stops without a call
+--- back once the user disconnected or Neovim is exiting.
 local function retry_until(deadline_ms, cb)
   local start = vim.uv.now()
   local function attempt()
+    if stopped() then
+      return
+    end
     try_pipe(function(ok)
-      if ok then
+      if stopped() then
+        return
+      elseif ok then
         cb(true)
       elseif vim.uv.now() - start >= deadline_ms then
         cb(false)
@@ -170,6 +190,7 @@ function M.connect(opts)
   opts = opts or {}
   local reason = opts.reason or "command"
   state.user_disconnected = false
+  shutting_down = false
 
   if state.connected() then
     if reason == "command" then
@@ -210,7 +231,7 @@ function M.connect(opts)
       end
       if may_start then
         vim.defer_fn(function()
-          if not state.connected() and transport.is_listening() then
+          if not state.connected() and transport.is_listening() and not stopped() then
             start_app_then(function() end)
           end
         end, 3000)
@@ -220,7 +241,8 @@ function M.connect(opts)
   end
 
   try_pipe(function(ok)
-    if ok then
+    -- Disconnected (or exiting) while the pipe was tried: no app is started for it.
+    if ok or stopped() then
       return
     end
     if may_start then
@@ -293,8 +315,9 @@ function M.status()
   return table.concat(parts, "; ")
 end
 
---- Stops everything (VimLeavePre).
+--- Stops everything (VimLeavePre). Closing the connection must not schedule a reconnect: `shutting_down` is set first.
 function M.shutdown()
+  shutting_down = true
   stop_reconnect()
   if state.conn then
     state.conn:close("Neovim is exiting")
@@ -309,6 +332,7 @@ function M.setup(opts)
   augroup = vim.api.nvim_create_augroup("contrepoint", { clear = true })
   vim.api.nvim_create_autocmd("ColorScheme", { group = augroup, callback = highlight.define_groups })
   vim.api.nvim_create_autocmd("VimLeavePre", { group = augroup, callback = M.shutdown })
+  require("contrepoint.disk").setup(augroup)
   if config.options.auto_connect then
     local function auto()
       M.connect({ reason = "startup", quiet = true })

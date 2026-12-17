@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
@@ -15,14 +18,18 @@ jobs:
           - { os: macos-latest, nvim: stable }
           - { os: windows-latest, nvim: stable }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: rhysd/action-setup-vim@v1
         with:
           neovim: true
           version: ${{ matrix.nvim }}
+      # Step time limits: a hang stops the step, and its log (each test named before it runs) shows where.
       - name: Unit tests
+        timeout-minutes: 5
         run: nvim --headless -u NONE -l tests/run.lua
       - name: End to end (WSL mode over TCP, a fake app)
         if: runner.os != 'Windows'
+        timeout-minutes: 5
         run: bash tests/e2e.sh

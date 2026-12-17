@@ -87,10 +87,17 @@ T.test("native: the plugin connects to the app's Unix socket and answers hello w
   T.wait(function()
     return require("contrepoint.state").hello_done
   end)
-  -- Already connected: a command now sends editor/attach.
+  -- Already connected: a command now sends editor/attach. Decoded, not searched as text: Neovim 0.10 writes the
+  -- slash escaped ("editor\/attach"), which is the same JSON.
   cp.connect({ reason = "command" })
   T.wait(function()
-    return table.concat(lines):find("editor/attach", 1, true) ~= nil
+    for _, line in ipairs(vim.split(table.concat(lines), "\n", { trimempty = true })) do
+      local ok, msg = pcall(vim.json.decode, line)
+      if ok and type(msg) == "table" and msg.method == "editor/attach" then
+        return true
+      end
+    end
+    return false
   end, 3000, "editor/attach")
   cp.disconnect()
   client:close()

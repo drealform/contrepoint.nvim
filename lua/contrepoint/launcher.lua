@@ -44,7 +44,10 @@ function M.programs_in(app_roots, platform)
         end
         -- one folder per build
         for _, b in ipairs(vim.fn.glob(version_dir .. "/*", false, true)) do
-          if vim.fn.isdirectory(b) == 1 then
+          -- Not an install's leftovers: a half-unpacked <build>.partial, or a <build>.old<hex> that could not be removed.
+          local name = vim.fs.basename(b)
+          local leftover = name:match("%.partial$") or name:match("%.old%x*$")
+          if not leftover and vim.fn.isdirectory(b) == 1 then
             programs[#programs + 1] = install.find_program(b, platform, 2)
           end
         end
@@ -99,13 +102,19 @@ function M.start(path)
     log.warn("The app was not found at %s", tostring(path))
     return false
   end
-  local handle, pid_or_err = vim.uv.spawn(path, {
+  local handle, pid_or_err
+  handle, pid_or_err = vim.uv.spawn(path, {
     args = {},
     detached = true,
     hide = false,
     stdio = { nil, nil, nil },
     cwd = vim.fs.dirname(path),
-  }, function() end)
+  }, function()
+    -- The process handle is ours to close once the app exits.
+    if handle and not handle:is_closing() then
+      handle:close()
+    end
+  end)
   if not handle then
     log.warn("Could not start %s: %s", path, tostring(pid_or_err))
     return false

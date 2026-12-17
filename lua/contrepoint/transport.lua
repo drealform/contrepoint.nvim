@@ -34,9 +34,37 @@ function M.pipe_exists(name)
   return vim.uv.fs_stat(M.pipe_path(name)) ~= nil
 end
 
+--- Why the socket at `path` is not the app's own, or nil when it may be. In a shared /tmp anyone can create
+--- /tmp/CoreFxPipe_<name> first, and whatever serves it gets the editor's requests: only a socket of this user's is
+--- used. On Windows the app's pipe admits only its own user.
+function M.socket_refusal(path)
+  if config.is_windows() then
+    return nil
+  end
+  local stat = vim.uv.fs_lstat(path)
+  if not stat then
+    return nil -- nothing there: connecting fails on its own
+  end
+  if stat.type ~= "socket" then
+    return path .. " is not a socket"
+  end
+  if stat.uid ~= vim.uv.getuid() then
+    return path .. " belongs to another user"
+  end
+  return nil
+end
+
 --- Connects to the app's pipe; `cb(err, pipe)` runs on the main loop.
 function M.connect_pipe(name, cb)
   local path = M.pipe_path(name)
+  local refusal = M.socket_refusal(path)
+  if refusal then
+    log.warn("Not connecting: %s.", refusal)
+    vim.schedule(function()
+      cb(refusal)
+    end)
+    return
+  end
   local pipe = vim.uv.new_pipe(false)
   if not pipe then
     cb("could not create a pipe handle")
@@ -117,15 +145,19 @@ function M.resolve_local_app_data(cb)
     return
   end
   local cwd = vim.fn.isdirectory("/mnt/c") == 1 and "/mnt/c" or nil
-  vim.system({ "cmd.exe", "/c", "echo %LOCALAPPDATA%" }, { text = true, cwd = cwd }, function(res)
+  local function fail(err)
+    vim.schedule(function()
+      cb(nil, err)
+    end)
+  end
+  -- /d: no AutoRun command of the user's, whose output would land in front of the path.
+  local ok, err = pcall(vim.system, { "cmd.exe", "/d", "/c", "echo %LOCALAPPDATA%" }, { text = true, cwd = cwd }, function(res)
     local win = trim(res.stdout)
     if res.code ~= 0 or win == "" or win:find("%%") then
-      vim.schedule(function()
-        cb(nil, "could not read %LOCALAPPDATA% from Windows")
-      end)
+      fail("could not read %LOCALAPPDATA% from Windows")
       return
     end
-    vim.system({ "wslpath", "-u", win }, { text = true }, function(res2)
+    local ok2, err2 = pcall(vim.system, { "wslpath", "-u", win }, { text = true }, function(res2)
       vim.schedule(function()
         local unix = trim(res2.stdout)
         if res2.code ~= 0 or unix == "" then
@@ -136,13 +168,23 @@ function M.resolve_local_app_data(cb)
         cb(unix)
       end)
     end)
+    if not ok2 then
+      fail("could not run wslpath: " .. tostring(err2))
+    end
   end)
+  if not ok then
+    fail("could not run cmd.exe: " .. tostring(err))
+  end
 end
 
 --- Writes the discovery file atomically (to .tmp, then renamed). Returns the file path or nil, err.
 function M.write_discovery(dir, info)
-  if vim.fn.isdirectory(dir) == 0 and vim.fn.mkdir(dir, "p") == 0 then
-    return nil, "could not create " .. dir
+  if vim.fn.isdirectory(dir) == 0 then
+    -- mkdir() throws (E739) on some failures rather than returning 0.
+    local made, merr = pcall(vim.fn.mkdir, dir, "p")
+    if not made or merr == 0 then
+      return nil, "could not create " .. dir .. (made and "" or ": " .. tostring(merr))
+    end
   end
   local distro = (vim.env.WSL_DISTRO_NAME or "linux"):gsub("[^%w%-_.]", "_")
   local file = string.format("%s/nvim-%s-%d.json", dir, distro, vim.uv.os_getpid())
@@ -151,8 +193,12 @@ function M.write_discovery(dir, info)
   if not f then
     return nil, err
   end
-  f:write(vim.json.encode(info))
-  f:close()
+  local wrote, werr = f:write(vim.json.encode(info))
+  local closed, cerr = f:close()
+  if not wrote or not closed then
+    os.remove(tmp)
+    return nil, werr or cerr or "could not write " .. tmp
+  end
   -- vim.uv.fs_rename replaces an existing file on Windows too (os.rename does not).
   local ok, rerr = vim.uv.fs_rename(tmp, file)
   if not ok then
@@ -213,11 +259,16 @@ function M.listen_tcp(on_client, cb)
   log.info("Listening on 127.0.0.1:%d", M.port)
 
   M.resolve_discovery_dir(function(dir, derr)
-    if not M.server then
+    -- Stopped, or stopped and started again while %LOCALAPPDATA% was asked for: this listener is gone, and the newer
+    -- one writes its own file (stopping it here on a failure would end the wrong listener).
+    if M.server ~= server then
       return cb("stopped")
     end
+    -- A failure stops listening: an open listener without a discovery file looks ready to the next listen_tcp, yet the
+    -- app can never find it.
     if not dir then
       log.error("WSL discovery folder not found: %s", derr)
+      M.stop_listening()
       return cb(derr)
     end
     local file, werr = M.write_discovery(dir, {
@@ -229,6 +280,7 @@ function M.listen_tcp(on_client, cb)
     })
     if not file then
       log.error("Could not write the discovery file in %s: %s", dir, tostring(werr))
+      M.stop_listening()
       return cb(werr)
     end
     M.discovery_file = file

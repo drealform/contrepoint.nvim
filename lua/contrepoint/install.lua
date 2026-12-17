@@ -43,16 +43,37 @@ function M.file_url(base, version, name)
   return string.format("%s/v%s/%s", base, version, encoded)
 end
 
---- HTTPS, or plain HTTP to this machine only (tests).
+--- HTTPS, or plain HTTP to this machine only (tests). The address part may hold only a host and a port: a user part
+--- (http://localhost@elsewhere) would send the request elsewhere, and spaces or control characters have no place.
 function M.is_allowed_url(url)
-  if type(url) ~= "string" then
+  if type(url) ~= "string" or url:find("[%s%c\\]") then
     return false
   end
-  if url:match("^https://[^/]+") then
+  local scheme, authority = url:match("^(https?)://([^/?#]+)")
+  if not scheme or not authority:match("^[%w%.%-]+$") and not authority:match("^[%w%.%-]+:%d+$")
+    and not authority:match("^%[[%x:]+%]$") and not authority:match("^%[[%x:]+%]:%d+$") then
+    return false
+  end
+  if scheme == "https" then
     return true
   end
-  local host = url:match("^http://([^/:]+)")
-  return host == "127.0.0.1" or host == "localhost"
+  local host = authority:gsub(":%d+$", "")
+  return host == "127.0.0.1" or host == "localhost" or host == "[::1]"
+end
+
+--- curl's arguments for `url`: only the address's own scheme (HTTPS, or HTTP to this machine), redirects included; a
+--- connection that does not open in 20 s, or a transfer slower than 1 KB/s for a minute, fails; at most `max_bytes`.
+function M.curl_args(url, max_bytes, extra)
+  local proto = url:match("^https://") and "=https" or "=http,https"
+  local args = {
+    "curl", "-fL", "--retry", "2", "--silent", "--show-error",
+    "--proto", proto, "--proto-redir", "=https",
+    "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "60",
+    "--max-filesize", tostring(max_bytes),
+  }
+  vim.list_extend(args, extra or {})
+  args[#args + 1] = url
+  return args
 end
 
 --- The manifest, or nil and why it is not one.
@@ -357,6 +378,37 @@ local function clean_up(root, keep, done)
   end)
 end
 
+--- Moves the unpacked `partial` folder to `target`, replacing what is there without losing it on a failure: the old
+--- folder is renamed aside first (a rename onto an existing folder fails on Windows), put back when the new one cannot
+--- take its place, and removed only once it has. Returns true, or nil and the error.
+function M.move_into_place(partial, target)
+  local aside
+  if vim.uv.fs_stat(target) then
+    local suffix = (vim.uv.random(4) or tostring(vim.uv.hrtime())):gsub(".", function(c)
+      return string.format("%02x", c:byte())
+    end)
+    aside = target .. ".old" .. suffix
+    local moved, merr = vim.uv.fs_rename(target, aside)
+    if not moved then
+      return nil, "could not move the installed copy aside: " .. tostring(merr)
+    end
+  end
+  local renamed, rerr = vim.uv.fs_rename(partial, target)
+  if not renamed then
+    if aside then
+      local back, berr = vim.uv.fs_rename(aside, target)
+      if not back then
+        log.warn("Could not put the installed copy back from %s: %s", aside, tostring(berr))
+      end
+    end
+    return nil, rerr
+  end
+  if aside then
+    remove(aside)
+  end
+  return true
+end
+
 --- Downloads, checks and unpacks `file` of `manifest` into its install folder under `root`; `done(program)` after.
 function M.download_and_unpack(root, manifest, file, done)
   local base = M.base_url()
@@ -368,9 +420,14 @@ function M.download_and_unpack(root, manifest, file, done)
   vim.fn.mkdir(downloads, "p")
   remove(archive)
   remove(partial)
+  if not M.is_allowed_url(url) then
+    fail("refusing to download from " .. url .. ": only HTTPS, or HTTP to this machine")
+    return
+  end
   notify(string.format("downloading %s %s…", file.name, manifest.version))
   log.info("Downloading %s to %s", url, archive)
-  run({ "curl", "-fL", "--retry", "2", "--silent", "--show-error", "-o", archive, url }, { text = true }, function(res)
+  -- An app build is about 100 MB; 1 GB is far above any.
+  run(M.curl_args(url, 1024 * 1024 * 1024, { "-o", archive }), { text = true }, function(res)
     if res.code ~= 0 then
       remove(archive)
       fail("could not download " .. url .. ": " .. vim.trim(res.stderr or ""))
@@ -391,8 +448,7 @@ function M.download_and_unpack(root, manifest, file, done)
           fail(uerr or (file.name .. " holds no Contrepoint program"))
           return
         end
-        remove(target)
-        local renamed, rerr = vim.uv.fs_rename(partial, target)
+        local renamed, rerr = M.move_into_place(partial, target)
         if not renamed then
           remove(partial)
           fail("could not move the app into place: " .. tostring(rerr))
@@ -429,8 +485,12 @@ function M.run(opts)
       return
     end
     local url = M.latest_manifest_url(M.base_url())
+    if not M.is_allowed_url(url) then
+      fail("refusing to read the release from " .. url .. ": only HTTPS, or HTTP to this machine (" .. M.BASE_URL_ENV .. ")")
+      return
+    end
     notify("looking for the newest release…")
-    run({ "curl", "-fsSL", "--retry", "2", url }, { text = true }, function(res)
+    run(M.curl_args(url, 1024 * 1024), { text = true }, function(res)
       if res.code ~= 0 then
         fail("could not read " .. url .. ": " .. vim.trim(res.stderr or ""))
         return

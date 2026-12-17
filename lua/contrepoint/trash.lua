@@ -33,8 +33,26 @@ function M.windows_path_from_wsl(path)
   return win ~= "" and win or nil
 end
 
---- The command that trashes `path` on this system: { cmd = argv, env = table|nil, name = string }, or nil.
-function M.command(path)
+--- As windows_path_from_wsl, without holding the editor: `cb(win_path or nil)` runs on the main loop.
+function M.windows_path_from_wsl_async(path, cb)
+  if not in_wsl() or not path:match("^/mnt/%a/") or vim.fn.executable("wslpath") ~= 1 then
+    cb(nil)
+    return
+  end
+  local ok = pcall(vim.system, { "wslpath", "-w", path }, { text = true, timeout = 3000 }, function(res)
+    vim.schedule(function()
+      local win = res.code == 0 and vim.trim(res.stdout or "") or ""
+      cb(win ~= "" and win or nil)
+    end)
+  end)
+  if not ok then
+    cb(nil)
+  end
+end
+
+--- The command that trashes `path` on this system: { cmd = argv, env = table|nil, name = string }, or nil. From WSL,
+--- `win_path` is the file's Windows path when the caller already has it (else it is asked for, which waits).
+function M.command(path, win_path)
   if config.is_windows() then
     local ps = vim.fn.executable("powershell.exe") == 1 and "powershell.exe"
       or (vim.fn.executable("powershell") == 1 and "powershell" or nil)
@@ -46,7 +64,7 @@ function M.command(path)
   end
   -- From WSL, a file on a Windows drive goes to the Windows Recycle Bin (Linux tools refuse or misplace it).
   if in_wsl() and path:match("^/mnt/%a/") and vim.fn.executable("powershell.exe") == 1 then
-    local win = M.windows_path_from_wsl(path)
+    local win = win_path or M.windows_path_from_wsl(path)
     if win then
       local wslenv = vim.env.WSLENV
       return { name = "PowerShell (Windows Recycle Bin)",
@@ -89,17 +107,14 @@ function M.tool_name()
   return c and c.name or nil
 end
 
---- Closes the file's buffer and moves the file to the trash; `cb(ok)` runs on the main loop. Returns false at once
---- (nothing closed or deleted) when the buffer has unsaved changes or no trash tool exists.
-function M.move_to_trash(file_path, cb)
-  local abs = paths.normalize(file_path)
+--- The trashing itself, once a WSL file's Windows path is known (`win`, or nil).
+local function trash_now(file_path, abs, native, win, cb)
   local buf = paths.find_buffer(file_path, false)
   if buf and vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].modified then
     cb(false)
     return
   end
-  local native = config.is_windows() and abs:gsub("/", "\\") or abs
-  local command = M.command(native)
+  local command = M.command(native, win)
   if not command then
     log.warn("No trash tool found; %s was left in place", file_path)
     cb(false)
@@ -135,6 +150,17 @@ function M.move_to_trash(file_path, cb)
     log.warn("Could not run %s: %s", command.name, tostring(err))
     cb(false)
   end
+end
+
+--- Closes the file's buffer and moves the file to the trash; `cb(ok)` runs on the main loop. Returns false (nothing
+--- closed or deleted) when the buffer has unsaved changes or no trash tool exists. From WSL, the Windows path of a file
+--- on a Windows drive is asked for first, in the background, so the editor never waits on it.
+function M.move_to_trash(file_path, cb)
+  local abs = paths.normalize(file_path)
+  local native = config.is_windows() and (abs:gsub("/", "\\")) or abs
+  M.windows_path_from_wsl_async(native, function(win)
+    trash_now(file_path, abs, native, win, cb)
+  end)
 end
 
 return M

@@ -71,20 +71,30 @@ for _, file in ipairs(vim.fn.glob(spec_dir .. "/*_spec.lua", false, true)) do
   dofile(file)
 end
 
+-- Every line is flushed, so a run that hangs still shows how far it got; in CI each test is named before it runs.
+local announce = (os.getenv("CI") or "") ~= ""
+local function say(...)
+  io.write(...)
+  io.stdout:flush()
+end
+
 local passed, failed = 0, 0
 for _, t in ipairs(tests) do
   if not filter or t.name:find(filter, 1, true) then
+    if announce then
+      say("run  ", t.name, "\n")
+    end
     vim.cmd("silent! %bwipeout!")
     local ok, err = xpcall(t.fn, debug.traceback)
     if ok then
       passed = passed + 1
-      io.write("ok   ", t.name, "\n")
+      say("ok   ", t.name, "\n")
     else
       failed = failed + 1
-      io.write("FAIL ", t.name, "\n    ", tostring(err):gsub("\n", "\n    "), "\n")
+      say("FAIL ", t.name, "\n    ", (tostring(err):gsub("\n", "\n    ")), "\n")
     end
   end
 end
-io.write(string.format("\n%d passed, %d failed\n", passed, failed))
+say(string.format("\n%d passed, %d failed\n", passed, failed))
 vim.fn.delete(T.tmp, "rf")
 os.exit(failed == 0 and 0 or 1)

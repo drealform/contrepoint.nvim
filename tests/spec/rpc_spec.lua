@@ -141,3 +141,48 @@ T.test("with a token, the first line must be editor/auth with that token", funct
   T.eq(nil, closed)
   T.eq(1, decoded(sent3)[1].result)
 end)
+
+T.test("before editor/auth a long line closes the connection; after it, long lines are taken", function()
+  local closed
+  local conn = make({ auth_token = "abc", on_close = function(_, r)
+    closed = r
+  end })
+  -- No newline ever comes: the bytes alone must not pile up.
+  for _ = 1, 3 do
+    conn:feed(string.rep("x", 2000))
+  end
+  T.ok(closed and closed:find("longer than", 1, true), tostring(closed))
+  T.eq(0, conn.parts_len, "nothing kept after the close")
+
+  closed = nil
+  local seen
+  local conn2, sent2 = make({ auth_token = "abc", handlers = { ["x/echo"] = function(p)
+    seen = p.v
+    return #p.v
+  end }, on_close = function(_, r)
+    closed = r
+  end })
+  conn2:feed('{"jsonrpc":"2.0","method":"editor/auth","params":{"token":"abc"}}\n{"jsonrpc":"2.0","id":1,"method":"x/echo","params":{"v":"')
+  local big = string.rep("y", 100000)
+  for _ = 1, 10 do
+    conn2:feed(big) -- a 1 MB line in pieces
+  end
+  conn2:feed('"}}\n')
+  T.eq(nil, closed)
+  T.eq(1000000, #seen)
+  T.eq(1000000, decoded(sent2)[1].result)
+end)
+
+T.test("after editor/auth a line past the limit closes the connection", function()
+  local closed
+  local old = rpc.MAX_LINE
+  rpc.MAX_LINE = 100
+  local conn = make({ on_close = function(_, r)
+    closed = r
+  end })
+  conn:feed(string.rep("z", 60))
+  T.eq(nil, closed)
+  conn:feed(string.rep("z", 60))
+  rpc.MAX_LINE = old
+  T.ok(closed and closed:find("longer than 100", 1, true), tostring(closed))
+end)

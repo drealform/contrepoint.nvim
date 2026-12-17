@@ -134,7 +134,7 @@ local function show(path)
   if win and win ~= vim.api.nvim_get_current_win() then
     vim.api.nvim_set_current_win(win)
   end
-  vim.cmd("drop " .. vim.fn.fnameescape(abs))
+  require("contrepoint.open").edit("drop", abs)
   return vim.api.nvim_get_current_buf()
 end
 
@@ -332,19 +332,21 @@ H["editor/select"] = function(params)
   if sr == er and sc == ec then
     vim.api.nvim_win_set_cursor(win, { sr + 1, sc })
   else
-    -- Visual selection with an inclusive end: step back to the last selected character.
-    if ec == 0 and er > sr then
-      er = er - 1
-      ec = math.max(#lines[er + 1] - 1, 0)
-    else
+    -- A character-wise selection whatever the last Visual mode was (`gv` would reuse a line- or block-wise one).
+    -- With 'selection' exclusive the cursor goes to the end itself; otherwise the end is inclusive, so the cursor
+    -- goes back to the start of the last selected character (a range ending at column 0 ends on the line before).
+    if vim.o.selection ~= "exclusive" then
+      if ec == 0 and er > sr then
+        er = er - 1
+        ec = #lines[er + 1]
+      end
       local prefix = lines[er + 1]:sub(1, ec)
-      local last_start = vim.fn.byteidx(prefix, math.max(vim.fn.strchars(prefix) - 1, 0))
-      ec = math.max(last_start, 0)
+      local chars = vim.fn.strchars(prefix, 1) -- composing characters go with their base, as byteidx() counts
+      ec = chars > 0 and vim.fn.byteidx(prefix, chars - 1) or 0
     end
-    vim.api.nvim_buf_set_mark(buf, "<", sr + 1, sc, {})
-    vim.api.nvim_buf_set_mark(buf, ">", er + 1, ec, {})
     vim.api.nvim_win_set_cursor(win, { sr + 1, sc })
-    vim.cmd("normal! gv")
+    vim.cmd("normal! v")
+    vim.api.nvim_win_set_cursor(win, { er + 1, ec })
   end
   vim.cmd("normal! zz")
   return vim.NIL
@@ -361,6 +363,12 @@ H["editor/getDirtyFiles"] = function()
 end
 
 local function write_buffer(buf)
+  -- Neovim would ask whether to overwrite a file changed on disk since it was read, and hold the request meanwhile.
+  if require("contrepoint.disk").changed(buf) then
+    log.warn("Not saved: %s changed on disk since Neovim read it. Reload it (:e) or save it yourself (:w!).",
+      vim.api.nvim_buf_get_name(buf))
+    return false
+  end
   local ok, err = pcall(vim.api.nvim_buf_call, buf, function()
     vim.cmd("silent write")
   end)

@@ -90,3 +90,78 @@ T.test("no language server: symbols answer null", function()
   end, 5000)
   T.eq(nil, refs)
 end)
+
+--- Runs `fn` with lsp.with_buffer answering `buf` and one fake client, and lsp.request answering `result` on the next
+--- turn of the loop after `before_answer()`.
+local function with_fake_server(buf, result, before_answer, fn)
+  local real_with, real_request = lsp.with_buffer, lsp.request
+  lsp.with_buffer = function(_, _, cb)
+    cb(buf, { { name = "fake", offset_encoding = "utf-16" } })
+  end
+  lsp.request = function(_, _, _, _, cb)
+    vim.schedule(function()
+      before_answer()
+      cb(result)
+    end)
+  end
+  local ok, err = pcall(fn)
+  lsp.with_buffer, lsp.request = real_with, real_request
+  T.ok(ok, err)
+end
+
+T.test("a buffer wiped before the server answers: symbols and references answer null, nothing throws", function()
+  local buf, path = T.file("wiped.cs", "class A { void B() {} }\n")
+  local symbols = { { name = "A", kind = 5, range = r(0, 0, 0, 24), selectionRange = r(0, 6, 0, 7), children = {
+    { name = "B", kind = 6, range = r(0, 10, 0, 22), selectionRange = r(0, 15, 0, 16) },
+  } } }
+  local wipe = function()
+    vim.cmd("silent! bwipeout! " .. buf)
+  end
+  with_fake_server(buf, symbols, wipe, function()
+    local done, result = false, "unset"
+    lsp.document_symbols(path, function(res)
+      done, result = true, res
+    end)
+    T.wait(function()
+      return done
+    end, 2000, "document_symbols answered")
+    T.eq(nil, result)
+  end)
+  buf, path = T.file("wiped2.cs", "class A { void B() {} }\n")
+  with_fake_server(buf, symbols, function()
+    vim.cmd("silent! bwipeout! " .. buf)
+  end, function()
+    local done, result = false, "unset"
+    lsp.find_references_in_file(path, "A.B", 10, function(res)
+      done, result = true, res
+    end)
+    T.wait(function()
+      return done
+    end, 2000, "find_references_in_file answered")
+    T.eq(nil, result)
+  end)
+end)
+
+T.test("a client that answers at once: the reply comes once, no timer is left to start", function()
+  local calls = 0
+  local client = { name = "sync" }
+  client.request = function(_, _, handler)
+    handler(nil, { "x" })
+    return true, 7
+  end
+  if vim.fn.has("nvim-0.11") == 1 then
+    -- 0.11 calls client:request(method, ...): `self` comes first
+    client.request = function(_, _, _, handler)
+      handler(nil, { "x" })
+      return true, 7
+    end
+  end
+  local got
+  lsp.request(client, "test/method", {}, nil, function(res)
+    calls = calls + 1
+    got = res
+  end, 20)
+  vim.wait(100)
+  T.eq(1, calls)
+  T.eq({ "x" }, got)
+end)

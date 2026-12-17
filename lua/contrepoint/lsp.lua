@@ -59,6 +59,10 @@ function M.request(client, method, params, bufnr, cb, ms)
     return
   end
   req_id = id
+  if done then
+    -- the client answered synchronously: finish() already closed the timer
+    return
+  end
   timer:start(ms or timeout_ms(), 0, function()
     vim.schedule(function()
       if not done then
@@ -257,15 +261,25 @@ function M.convert_symbols(result, lines, enc)
   return roots
 end
 
+--- True while `buf` can still be read: not wiped or unloaded (as it may be by the time an asynchronous answer comes).
+local function usable(buf)
+  return buf ~= nil and vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_is_loaded(buf)
+end
+
+--- `cb(result, buf, client)`; the result is nil when no server answered or the buffer went away meanwhile.
 local function raw_symbols(path, cb)
   M.with_buffer(path, "textDocument/documentSymbol", function(buf, clients)
-    if not buf or #clients == 0 then
+    if not usable(buf) or #clients == 0 then
       cb(nil)
       return
     end
     local client = clients[1]
     local params = { textDocument = { uri = vim.uri_from_bufnr(buf) } }
     M.request(client, "textDocument/documentSymbol", params, buf, function(result)
+      if not usable(buf) then
+        cb(nil)
+        return
+      end
       cb(result, buf, client)
     end)
   end)
@@ -274,7 +288,7 @@ end
 --- `cb(DocumentSymbol[] | nil)`.
 function M.document_symbols(path, cb)
   raw_symbols(path, function(result, buf, client)
-    if result == nil or not buf then
+    if result == nil or not usable(buf) then
       cb(nil)
       return
     end

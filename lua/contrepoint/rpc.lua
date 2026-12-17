@@ -43,7 +43,8 @@ function M.new(stream, opts)
     on_close = opts.on_close,
     on_auth = opts.on_auth,
     write_fn = opts.write,
-    buffer = "",
+    parts = {}, -- the pieces of the line not yet ended
+    parts_len = 0,
     closed = false,
     next_id = 1,
     pending = {},
@@ -72,16 +73,35 @@ function Rpc:start()
   end)
 end
 
---- Feeds received bytes: complete lines are handled, a partial line waits for the rest.
+--- The longest line taken. Before editor/auth a line is the token's (about 100 bytes): anything longer than
+--- MAX_AUTH_LINE closes the connection, so an unauthenticated peer cannot fill the memory. After it, lines carry
+--- code (setClipboard, applyEdit), far below MAX_LINE.
+M.MAX_AUTH_LINE = 4096
+M.MAX_LINE = 64 * 1024 * 1024
+
+--- Feeds received bytes: complete lines are handled, a partial line waits for the rest. A partial line is kept as
+--- pieces, joined once its end arrives: appending each chunk to one string would copy the line again every time.
 function Rpc:feed(chunk)
-  self.buffer = self.buffer .. chunk
+  local start = 1
   while not self.closed do
-    local nl = self.buffer:find("\n", 1, true)
-    if not nl then
-      break
+    local limit = self.authenticated and M.MAX_LINE or M.MAX_AUTH_LINE
+    local nl = chunk:find("\n", start, true)
+    local piece = chunk:sub(start, nl and nl - 1 or nil)
+    if #piece > 0 then
+      self.parts[#self.parts + 1] = piece
+      self.parts_len = self.parts_len + #piece
     end
-    local line = self.buffer:sub(1, nl - 1)
-    self.buffer = self.buffer:sub(nl + 1)
+    if self.parts_len > limit then
+      log.warn("Closed a connection whose line passed %d bytes", limit)
+      self:close("a line longer than " .. limit .. " bytes")
+      return
+    end
+    if not nl then
+      return
+    end
+    start = nl + 1
+    local line = table.concat(self.parts)
+    self.parts, self.parts_len = {}, 0
     if line:sub(-1) == "\r" then
       line = line:sub(1, -2)
     end
@@ -240,6 +260,7 @@ function Rpc:close(reason)
     return
   end
   self.closed = true
+  self.parts, self.parts_len = {}, 0
   if self.stream and not self.stream:is_closing() then
     pcall(self.stream.read_stop, self.stream)
     self.stream:close()

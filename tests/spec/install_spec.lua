@@ -53,6 +53,27 @@ T.test("install: links come from the release address, never from the manifest", 
   T.ok(install.is_allowed_url("https://github.com/x"))
   T.ok(install.is_allowed_url("http://127.0.0.1:8000/x"))
   T.ok(not install.is_allowed_url("http://example.com/x"))
+  T.ok(install.is_allowed_url("http://localhost/x"))
+  T.ok(install.is_allowed_url("http://[::1]:8000/x"))
+  -- A user part sends the request to the host after the @.
+  T.ok(not install.is_allowed_url("http://localhost:8080@evil.com/x"))
+  T.ok(not install.is_allowed_url("https://user@github.com/x"))
+  T.ok(not install.is_allowed_url("https://github.com /x"))
+  T.ok(not install.is_allowed_url("https://github.com\n/x"))
+  T.ok(not install.is_allowed_url("ftp://github.com/x"))
+  T.ok(not install.is_allowed_url("file:///etc/passwd"))
+end)
+
+T.test("install: curl keeps to the address's scheme, redirects included, with time and size limits", function()
+  local args = install.curl_args("https://github.com/x", 100, { "-o", "out" })
+  local line = table.concat(args, " ")
+  T.ok(line:find("--proto =https --proto-redir =https", 1, true), line)
+  T.ok(line:find("--connect-timeout 20", 1, true), line)
+  T.ok(line:find("--speed-limit 1024 --speed-time 60", 1, true), line)
+  T.ok(line:find("--max-filesize 100", 1, true), line)
+  T.eq("https://github.com/x", args[#args])
+  T.eq("out", args[#args - 1])
+  T.ok(table.concat(install.curl_args("http://127.0.0.1:9/x", 1), " "):find("--proto =http,https", 1, true))
 end)
 
 T.test("install: the program is found inside the unpacked build, whatever folder the archive adds", function()
@@ -76,6 +97,16 @@ T.test("launcher: finds the editors' downloads (<version>/<build>/) and the old 
   T.ok(c[1]:find("1.0.10/app-godot-win-x64/Contrepoint.Godot.exe", 1, true), c[1])
   T.ok(c[2]:find("1.0.9/app-wpf-win-x64/Contrepoint.Wpf.exe", 1, true), c[2])
   T.ok(c[3]:find("1.0.2/Contrepoint.Godot.exe", 1, true), c[3])
+end)
+
+T.test("launcher: an install's leftovers (.partial, .old<hex>) are never started", function()
+  local root = T.tmp .. "/leftovers/app"
+  touch(root .. "/1.0.3/app-godot-win-x64.partial/Contrepoint.Godot.exe")
+  touch(root .. "/1.0.3/app-godot-win-x64.old0a1b2c3d/Contrepoint.Godot.exe")
+  touch(root .. "/1.0.2/app-godot-win-x64/Contrepoint.Godot.exe")
+  local c = launcher.programs_in({ root }, "win-x64")
+  T.eq(1, #c, vim.inspect(c))
+  T.ok(c[1]:find("1.0.2/app-godot-win-x64/Contrepoint.Godot.exe", 1, true), c[1])
 end)
 
 -- A whole install against a fake release on this machine: needs Python for the server and only runs where the build
@@ -221,4 +252,50 @@ T.test("hello: another editor protocol is shown, saying which side to update", f
   T.eq(nil, host.protocol_mismatch(nil, nil))
   T.ok(host.protocol_mismatch(host.PROTOCOL_VERSION + 1, "2.0.0"):find("update the plugin", 1, true))
   T.ok(host.protocol_mismatch(host.PROTOCOL_VERSION - 1, "0.9.0"):find(":Contrepoint install", 1, true))
+end)
+
+T.test("install: a new build replaces the installed one of its version, leaving nothing aside", function()
+  local root = T.tmp .. "/swap-ok/app/1.2.3"
+  local target = root .. "/app-godot-win-x64"
+  touch(target .. "/old.txt")
+  touch(target .. ".partial/new.txt")
+  local ok, err = install.move_into_place(target .. ".partial", target)
+  T.eq(true, ok, tostring(err))
+  T.ok(vim.uv.fs_stat(target .. "/new.txt"), "the new build is in place")
+  T.eq(nil, vim.uv.fs_stat(target .. "/old.txt"), "the old build is gone")
+  T.eq({ "app-godot-win-x64" }, vim.tbl_map(vim.fs.basename, vim.fn.glob(root .. "/*", false, true)),
+    "no .partial or .old folder is left")
+end)
+
+T.test("install: when the new build cannot take its place, the installed one stays", function()
+  local root = T.tmp .. "/swap-fail/app/1.2.3"
+  local target = root .. "/app-godot-win-x64"
+  local partial = target .. ".partial"
+  touch(target .. "/old.txt")
+  touch(partial .. "/new.txt")
+  local real = vim.uv.fs_rename
+  vim.uv.fs_rename = function(from, to)
+    if from == partial then
+      return nil, "EPERM: operation not permitted"
+    end
+    return real(from, to)
+  end
+  local ok, res, err = pcall(install.move_into_place, partial, target)
+  vim.uv.fs_rename = real
+  T.ok(ok, res)
+  T.eq(nil, res)
+  T.ok(tostring(err):find("EPERM", 1, true), tostring(err))
+  T.ok(vim.uv.fs_stat(target .. "/old.txt"), "the installed build is back in place")
+  T.ok(vim.uv.fs_stat(partial .. "/new.txt"), "the new build is still where it was unpacked")
+  local left = vim.tbl_map(vim.fs.basename, vim.fn.glob(root .. "/*", false, true))
+  table.sort(left)
+  T.eq({ "app-godot-win-x64", "app-godot-win-x64.partial" }, left, "nothing left aside")
+end)
+
+T.test("install: a first install moves the build into place", function()
+  local target = T.tmp .. "/swap-new/app/1.2.3/app-godot-win-x64"
+  touch(target .. ".partial/new.txt")
+  T.eq(true, (install.move_into_place(target .. ".partial", target)))
+  T.ok(vim.uv.fs_stat(target .. "/new.txt"))
+  T.eq(nil, vim.uv.fs_stat(target .. ".partial"))
 end)

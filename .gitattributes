@@ -1,0 +1,2 @@
+# Shell scripts run on Linux and macOS (and in WSL), where a CR at a line end breaks them.
+*.sh text eol=lf

@@ -1,8 +1,15 @@
 -- Messages, confirmations and the diff view. Nothing here blocks the editor.
 local M = {}
 
+--- An app message (editor/showMessage): answered at once, shown on one line, never with a "Press ENTER" prompt
+--- that would hold the editor and could end the selection the app just made. The whole text goes to the log.
 function M.show_message(message, is_warning)
-  vim.notify(tostring(message or ""), is_warning and vim.log.levels.WARN or vim.log.levels.INFO, { title = "Contrepoint" })
+  local text = tostring(message or "")
+  local level = is_warning and vim.log.levels.WARN or vim.log.levels.INFO
+  require("contrepoint.log").record(level, "app: " .. text)
+  -- The app's messages mostly name Contrepoint already; once is enough on a line that has to fit.
+  local shown = text:match("^%s*[Cc]ontrepoint") and text or ("Contrepoint: " .. text)
+  require("contrepoint.notice").show(shown, level)
 end
 
 -- The built-in vim.ui.select waits in inputlist(), which holds the event loop; a small floating picker is used
@@ -108,14 +115,34 @@ function M.confirm(question, confirm_label, decline_label, cb)
   end
 end
 
+--- A file path for :edit, or an error. A name with a scheme is not a file to :edit: term://cmd runs cmd, and netrw
+--- fetches scp://, http:// and the like.
+local function file_to_edit(path)
+  -- A control character (a line break) would end the Ex command and start another.
+  if type(path) ~= "string" or path == "" or path:match("^%a[%w+.-]*://") or path:find("%c") then
+    error("not a file path: " .. tostring(path))
+  end
+  return require("contrepoint.paths").normalize(path)
+end
+
 --- Opens two files side by side in a new tab page, in diff mode, each window labelled.
 function M.show_diff(left, right, title, left_label, right_label)
+  left, right = file_to_edit(left), file_to_edit(right)
+  local open = require("contrepoint.open")
   vim.cmd("tabnew")
   local tab = vim.api.nvim_get_current_tabpage()
-  vim.cmd("edit " .. vim.fn.fnameescape(left))
-  local left_win = vim.api.nvim_get_current_win()
-  vim.cmd("diffthis")
-  vim.cmd("rightbelow vsplit " .. vim.fn.fnameescape(right))
+  -- A file stopped by its swap file leaves no half-made tab page behind.
+  local left_win
+  local ok, err = pcall(function()
+    open.edit("edit", left)
+    left_win = vim.api.nvim_get_current_win()
+    vim.cmd("diffthis")
+    open.edit("rightbelow vsplit", right)
+  end)
+  if not ok then
+    pcall(vim.cmd, "silent! tabclose")
+    error(err, 0)
+  end
   local right_win = vim.api.nvim_get_current_win()
   vim.cmd("diffthis")
   local function bar(label)

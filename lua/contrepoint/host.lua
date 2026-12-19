@@ -580,12 +580,21 @@ H["editor/choose"] = function(params, reply)
   return rpc.ASYNC
 end
 
+--- Whether a path is absolute: `C:\` or `C:/` or `\\server` on Windows, `/` elsewhere. Not vim.fn.isabsolutepath,
+--- which Neovim 0.10 does not have.
+local function is_absolute(path)
+  if vim.fn.has("win32") == 1 then
+    return path:match("^%a:[/\\]") ~= nil or path:match("^[/\\][/\\]") ~= nil
+  end
+  return path:sub(1, 1) == "/"
+end
+
 --- Opens the folder as Neovim's project: a :cd (:tcd when this tab has its own folder), answered first. The
 --- DirChanged that follows reconnects for the new project as any :cd does (init._on_dir_changed).
 H["editor/openFolder"] = function(params, reply)
   local folder = need_path(params, "path")
   -- Only an absolute path reaches :cd: `:cd -` goes to the previous folder, a relative one depends on the current one.
-  if vim.fn.isabsolutepath(folder) ~= 1 then
+  if not is_absolute(folder) then
     error(rpc.invalid_params("path must be absolute"))
   end
   if vim.fn.isdirectory(folder) ~= 1 then

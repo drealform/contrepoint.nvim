@@ -6,6 +6,7 @@
 ---@field set_title boolean Keep the workspace marker in the terminal title while connected.
 ---@field wsl "auto"|"on"|"off" Listen on TCP for the Windows app (auto: when running inside WSL).
 ---@field wsl_discovery_dir string|nil Where the WSL discovery file goes; %LOCALAPPDATA%\Contrepoint\wsl when nil.
+---@field pipe_token_dir string|nil Windows: where the app keeps its editor pipe's token file; %LOCALAPPDATA%\Contrepoint\pipe when nil (an isolated app: <profile root>\Contrepoint\pipe).
 ---@field reconnect_interval_ms integer Retry the pipe this often while auto-connecting (0: never).
 ---@field connect_timeout_ms integer How long an explicit connect waits for a started app.
 ---@field lsp_timeout_ms integer How long one language server request may take.
@@ -25,6 +26,7 @@ M.defaults = {
   set_title = true,
   wsl = "auto",
   wsl_discovery_dir = nil,
+  pipe_token_dir = nil,
   reconnect_interval_ms = 5000,
   connect_timeout_ms = 20000,
   lsp_timeout_ms = 10000,

@@ -30,6 +30,11 @@ local function debounce(name, fn)
   timers[name] = timer
   timer:start(M.DEBOUNCE_MS, 0, function()
     vim.schedule(function()
+      -- Stopped (disable) after it fired, and maybe replaced since: a newer timer under the same name is not this one's
+      -- to clear, and a stopped one's call is dropped.
+      if timers[name] ~= timer then
+        return
+      end
       timers[name] = nil
       if not timer:is_closing() then
         timer:close()
@@ -405,6 +410,9 @@ function M.disable()
   M.pending_changed = {}
   M.watched = {}
   M.batch = {}
+  -- A buffer closed while disconnected is not reported, so a close remembered from this session would only hide the
+  -- same buffer's close in the next.
+  M.closed_sent = {}
   stop_timers()
   if group then
     pcall(vim.api.nvim_del_augroup_by_id, group)

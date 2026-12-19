@@ -40,6 +40,27 @@ T.test("a rename replaces an older discovery file of the same Neovim", function(
   os.remove(f2)
 end)
 
+T.test("the discovery file goes through a new temp file of its own, readable by this user alone", function()
+  local dir = T.tmp .. "/disco3"
+  vim.fn.mkdir(dir, "p")
+  local distro = (vim.env.WSL_DISTRO_NAME or "linux"):gsub("[^%w%-_.]", "_")
+  local file = string.format("%s/nvim-%s-%d.json", dir, distro, vim.uv.os_getpid())
+  -- The old fixed temp name, already there (another user's file or a link): neither written through nor renamed.
+  local planted = file .. ".tmp"
+  local f = assert(io.open(planted, "wb"))
+  f:write("planted")
+  f:close()
+  T.eq(file, transport.write_discovery(dir, { port = 3, token = "abc" }))
+  T.eq(3, vim.json.decode(T.read(file)).port)
+  T.eq("planted", T.read(planted), "the planted file is untouched")
+  T.eq(2, #vim.fn.glob(dir .. "/*", false, true), "no temp file left")
+  if vim.fn.has("win32") == 0 then
+    T.eq(tonumber("600", 8), bit.band(vim.uv.fs_stat(file).mode, tonumber("777", 8)), "mode 0600")
+  end
+  os.remove(file)
+  os.remove(planted)
+end)
+
 T.test("pipe paths", function()
   if vim.fn.has("win32") == 1 then
     T.eq([[\\.\pipe\ContrepointEditor]], transport.pipe_path("ContrepointEditor"))
@@ -144,10 +165,10 @@ T.test("every method of the protocol has a handler", function()
     "editor/hello", "editor/getWorkspace", "editor/getOpenDocument", "editor/isOpen", "editor/getActiveEditor",
     "editor/showDocument", "editor/select", "editor/getDirtyFiles", "editor/saveAll", "editor/applyEdit",
     "editor/saveDocument", "editor/reloadFromDisk", "editor/replaceSelection", "editor/setHighlight",
-    "editor/clearHighlights", "editor/setClipboard", "editor/showMessage", "editor/confirm", "editor/moveToTrash",
+    "editor/clearHighlights", "editor/setClipboard", "editor/showMessage", "editor/confirm", "editor/choose", "editor/moveToTrash",
     "editor/getDocumentSymbols", "editor/findReferences", "editor/findReferencesInFile", "editor/getProblems",
     "editor/getFileDiagnostics", "editor/findDeclarationFiles", "editor/showDiff", "editor/watchDocuments",
-    "editor/reveal",
+    "editor/reveal", "editor/openFolder", "editor/closeDocument",
   }
   local handlers = require("contrepoint.host").handlers
   for _, m in ipairs(methods) do
@@ -165,6 +186,21 @@ T.test("trash: a modified buffer is refused and nothing is closed or deleted", f
   T.eq(false, result)
   T.ok(vim.api.nvim_buf_is_loaded(buf))
   T.ok(vim.uv.fs_stat(path) ~= nil)
+end)
+
+T.test("closeDocument: a deleted file's buffer closes unmodified only, and says why it stays", function()
+  local close = require("contrepoint.host").handlers["editor/closeDocument"]
+  local buf, path = T.file("close1.txt", "old\n")
+  os.remove(path)
+  T.ok(not pcall(close, { filePath = path }), "only the unmodified close exists")
+  vim.cmd("normal! ix")
+  T.eq({ closed = false, reason = "unsaved" }, close({ filePath = path, onlyIfUnmodified = true }))
+  T.ok(vim.api.nvim_buf_is_loaded(buf), "a modified buffer is kept")
+  vim.cmd("silent! undo")
+  vim.bo[buf].modified = false
+  T.eq({ closed = true }, close({ filePath = path, onlyIfUnmodified = true }))
+  T.ok(not vim.api.nvim_buf_is_valid(buf), "the buffer is gone")
+  T.eq({ closed = false, reason = "notOpen" }, close({ filePath = path, onlyIfUnmodified = true }))
 end)
 
 T.test("trash: a saved file goes to the trash and its buffer closes", function()

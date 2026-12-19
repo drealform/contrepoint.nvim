@@ -186,3 +186,25 @@ T.test("after editor/auth a line past the limit closes the connection", function
   rpc.MAX_LINE = old
   T.ok(closed and closed:find("longer than 100", 1, true), tostring(closed))
 end)
+
+T.test("a request that cannot be sent is not left waiting for an answer", function()
+  -- A stream whose write fails.
+  local stream = { is_closing = function() return false end, close = function() end, read_stop = function() end }
+  function stream.write()
+    error("broken pipe")
+  end
+  local conn = rpc.new(stream, {})
+  local called = false
+  T.eq(false, conn:request("x/ask", {}, function()
+    called = true
+  end))
+  T.eq({}, conn.pending)
+  conn:close("done")
+  T.ok(not called, "no answer for a request never sent")
+
+  -- Not authenticated yet, or leaving: nothing is sent.
+  local unauth, sent = make({ auth_token = "t" })
+  T.eq(false, unauth:request("x/ask", {}, function() end))
+  T.eq({}, sent)
+  T.eq({}, unauth.pending)
+end)

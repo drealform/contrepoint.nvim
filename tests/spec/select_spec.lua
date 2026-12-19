@@ -84,3 +84,32 @@ T.test("select of an empty range only moves the cursor", function()
   T.eq({ 2, 2 }, vim.api.nvim_win_get_cursor(0))
   T.eq(buf, vim.api.nvim_get_current_buf())
 end)
+
+T.test("a block-wise Visual selection is no selection: replaceSelection inserts at the cursor, nothing between rows goes", function()
+  local buf = T.file("block.txt", "abcd\nefgh\nijkl\n")
+  vim.cmd("normal! gg0l\22jl")
+  T.eq("\22", vim.fn.mode())
+  T.eq("", host.handlers["editor/getActiveEditor"]().selectedText)
+  T.eq(true, host.handlers["editor/replaceSelection"]({ text = "X" }))
+  T.eq("n", vim.fn.mode(), "out of Visual mode")
+  T.eq({ "abcd", "efXgh", "ijkl" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+end)
+
+T.test("with 'selection' exclusive the character under the cursor is not part of the selection", function()
+  local old = vim.o.selection
+  vim.o.selection = "exclusive"
+  local ok, err = pcall(function()
+    local buf = T.file("excl.txt", "abcdef\n")
+    vim.cmd("normal! 0lv3l")
+    T.eq("bcd", host.handlers["editor/getActiveEditor"]().selectedText)
+    T.eq(true, host.handlers["editor/replaceSelection"]({ text = "X" }))
+    T.eq({ "aXef" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+    -- Selected backwards: the end in the text is still the excluded one.
+    buf = T.file("excl2.txt", "abcdef\n")
+    vim.cmd("normal! 04lv3h")
+    T.eq("bcd", host.handlers["editor/getActiveEditor"]().selectedText)
+  end)
+  vim.o.selection = old
+  leave_visual()
+  T.ok(ok, err)
+end)

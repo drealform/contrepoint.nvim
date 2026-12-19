@@ -5,13 +5,19 @@ local state = require("contrepoint.state")
 
 local M = {}
 
-M.version = "0.1.2"
+M.version = "0.1.3"
 
 local reconnect_timer = nil
 local connecting = false
 local augroup = nil
 -- Set once Neovim is exiting: nothing may schedule a reconnect after that (until an explicit connect).
 local shutting_down = false
+-- Windows: the native-pipe connection waiting for the app's hello with the pipe's token (not yet state.conn). A
+-- disconnect or shutdown closes it, so it never becomes the session's.
+local pending_conn = nil
+-- Raised by each disconnect and shutdown: a connection made before one is never adopted after it, even by a later
+-- connect.
+local generation = 0
 
 --- True when no connection should be made now: the user disconnected, or Neovim is exiting.
 local function stopped()
@@ -35,6 +41,14 @@ end
 
 local adopt, on_closed, on_stream, try_pipe
 
+--- Forgets what the ended session's hello would have used: the app's identity, the queued on-ready callbacks and a
+--- command's reason, so none of it carries over to an unrelated later connection.
+local function reset_session()
+  state.app = nil
+  state.after_hello = {}
+  state.reason = "startup"
+end
+
 --- Makes `conn` the session's connection (a newer connection replaces an older one).
 adopt = function(conn)
   local old = state.conn
@@ -55,6 +69,14 @@ on_closed = function(conn, reason)
   state.conn = nil
   state.hello_done = false
   state.project = nil
+  state.app = nil
+  -- A connect already under way (a reconnect, or one made while this connection was leaving) owns the queue and the
+  -- reason by now; otherwise they belonged to this session. A leaving connection's session was over before it closed:
+  -- it had its hello (which empties the queue and resets the reason), so what is there now was queued by a connect made
+  -- during the leave, even one that failed at once (no pipe yet) or waits for the app (WSL).
+  if not conn.leaving and not connecting and pending_conn == nil then
+    reset_session()
+  end
   require("contrepoint.events").disable()
   require("contrepoint.highlight").clear()
   require("contrepoint.focus").clear_title()
@@ -64,23 +86,47 @@ on_closed = function(conn, reason)
   end
 end
 
-on_stream = function(stream, token)
+--- `token`: the WSL connection's (editor/auth). `pipe_token`: the Windows pipe's (the hello's pipeToken). A connection
+--- with either is adopted (made the session's, logged "Connected") only once the token matched; until then it gets 10 s.
+--- `settled(ok)`, when given, runs once: true when the connection was adopted, false when it closed before.
+on_stream = function(stream, token, pipe_token, settled)
+  local made_in = generation
+  local function settle(ok)
+    local s = settled
+    settled = nil
+    if s then
+      s(ok)
+    end
+  end
   local rpc = require("contrepoint.rpc")
   local conn = rpc.new(stream, {
     handlers = require("contrepoint.host").handlers,
+    notifications = require("contrepoint.host").notifications,
     auth_token = token,
-    on_close = on_closed,
+    pipe_token = pipe_token,
+    on_close = function(c, reason)
+      settle(false)
+      on_closed(c, reason)
+    end,
     on_auth = function(c)
+      if stopped() or made_in ~= generation then
+        -- Disconnected (or exiting) while the app proved itself, even when connected again since.
+        c:close("disconnected by the user")
+        return
+      end
       adopt(c)
+      settle(true)
     end,
   })
-  if token == nil then
+  if token == nil and pipe_token == nil then
     adopt(conn)
+    settle(true)
   else
-    -- An unauthenticated connection gets a few seconds to send its token.
+    -- An unauthenticated connection gets a few seconds to send its token (WSL), or its hello with the pipe's token.
+    local why = token ~= nil and "no editor/auth in time" or "no editor/hello with the pipe's token in time"
     vim.defer_fn(function()
       if not conn.authenticated and not conn.closed then
-        conn:close("no editor/auth in time")
+        conn:close(why)
       end
     end, 10000)
   end
@@ -88,38 +134,86 @@ on_stream = function(stream, token)
   return conn
 end
 
---- One attempt at the native pipe; `cb(true)` when connected.
+-- The callbacks waiting for the dial under way, each with the generation it was made in.
+local dial_waiters = {}
+
+--- One attempt at the native pipe; `cb(true)` when connected. A call while a dial is under way waits for that dial,
+--- unless a disconnect came between: a dial from before one is not this call's, and it dials again.
 try_pipe = function(cb)
   local transport = require("contrepoint.transport")
   if connecting then
-    cb(false)
+    table.insert(dial_waiters, { cb = cb, gen = generation })
     return
   end
   if not transport.pipe_exists() then
+    transport.token_not_refused()
     cb(false)
     return
   end
   connecting = true
-  transport.connect_pipe(config.options.pipe_name, function(err, pipe)
+  local dialed_in = generation
+  dial_waiters = { { cb = cb, gen = dialed_in } }
+  local function done(ok)
     connecting = false
+    local waiters = dial_waiters
+    dial_waiters = {}
+    for _, w in ipairs(waiters) do
+      -- Only a waiter of the current generation dials again: one from a generation since disconnected is answered.
+      if w.gen == generation and w.gen ~= dialed_in and not stopped() then
+        try_pipe(w.cb)
+      else
+        w.cb(ok and w.gen == dialed_in)
+      end
+    end
+  end
+  transport.connect_pipe(config.options.pipe_name, function(err, pipe, pipe_token)
     if err or not pipe then
-      cb(false)
+      done(false)
       return
     end
-    if stopped() then
-      -- disconnected (or exiting) while the pipe was connecting
+    if stopped() or dialed_in ~= generation then
+      -- disconnected (or exiting) while the pipe was connecting, even when connected again since
       pipe:close()
-      cb(false)
+      done(false)
       return
     end
     if state.connected() then
       pipe:close()
-      cb(true)
+      done(true)
       return
     end
-    on_stream(pipe, nil)
-    cb(true)
+    if pipe_token == nil then
+      on_stream(pipe, nil, nil)
+      done(true)
+      return
+    end
+    -- Windows: not connected (nor another attempt made, nor retrying stopped) before the app's hello carries the
+    -- pipe's token; a connection closed before it is a failed attempt, retried as usual. Kept as pending_conn
+    -- meanwhile, for disconnect and shutdown to close.
+    local settled = false
+    local conn
+    conn = on_stream(pipe, nil, pipe_token, function(ok)
+      settled = true
+      if pending_conn == conn then
+        pending_conn = nil
+      end
+      done(ok)
+    end)
+    if not settled then
+      pending_conn = conn
+    end
   end)
+end
+
+--- Closes the native-pipe connection still waiting for the app's hello (its close ends the attempt), and raises the
+--- generation so that nothing made before is adopted.
+local function drop_pending(reason)
+  generation = generation + 1
+  local conn = pending_conn
+  pending_conn = nil
+  if conn and not conn.closed then
+    conn:close(reason)
+  end
 end
 
 function M._schedule_reconnect()
@@ -253,9 +347,10 @@ function M.connect(opts)
     return
   end
 
+  local made_in = generation
   try_pipe(function(ok)
-    -- Disconnected (or exiting) while the pipe was tried: no app is started for it.
-    if ok or stopped() then
+    -- Disconnected (or exiting) while the pipe was tried, even when connected again since: no app is started for it.
+    if ok or stopped() or made_in ~= generation then
       return
     end
     if may_start then
@@ -278,12 +373,38 @@ function M.connect(opts)
   end)
 end
 
---- Ends the session; nothing reconnects until the next connect.
-function M.disconnect()
+--- How long a leave waits for `editor/leaving` to be written before the connection closes anyway.
+M.LEAVE_TIMEOUT_MS = 1000
+
+--- Ends the session's connection on purpose: `editor/leaving` `{ reason }` first ("folderClosed", "windowClosing" or
+--- "disconnect"), so the app knows the editor left and was not lost, then the connection closes once it is written.
+--- Best effort: before the hello (the app has no session yet) it just closes, which the app takes as a loss.
+--- Returns the connection, closed or closing.
+local function leave(reason, why)
+  local conn = state.conn
+  if not conn or conn.closed then
+    return nil
+  end
+  if state.hello_done then
+    conn:notify_and_close("editor/leaving", { reason = reason }, why, M.LEAVE_TIMEOUT_MS)
+  else
+    conn:close(why)
+  end
+  return conn
+end
+
+--- Ends the session; nothing reconnects until the next connect. `reason` (internal): why the plugin leaves, the
+--- user's disconnect when not given.
+---@param reason? "disconnect"|"folderClosed"
+function M.disconnect(reason)
   state.user_disconnected = true
   stop_reconnect()
-  if state.conn then
-    state.conn:close("disconnected by the user")
+  drop_pending("disconnected by the user")
+  reset_session()
+  if reason == "folderClosed" then
+    leave("folderClosed", "the project changed")
+  else
+    leave("disconnect", "disconnected by the user")
   end
   if config.is_wsl() then
     require("contrepoint.transport").stop_listening()
@@ -311,8 +432,13 @@ function M._on_dir_changed(scope)
   end
   log.info("Neovim is now in %s: project %s, reconnecting", workspace.current_dir(), project.root)
   notify("the project is now " .. project.root .. "; reconnecting")
-  M.disconnect()
+  M.disconnect("folderClosed")
+  -- Neovim exiting or a disconnect before the reconnect runs: it does not run.
+  local gen = generation
   vim.schedule(function()
+    if shutting_down or generation ~= gen then
+      return
+    end
     M.connect({ reason = "startup", start = false, quiet = true })
   end)
 end
@@ -356,11 +482,16 @@ function M.status()
 end
 
 --- Stops everything (VimLeavePre). Closing the connection must not schedule a reconnect: `shutting_down` is set first.
+--- The app hears the editor leave (`editor/leaving` "windowClosing"): Neovim waits for it, at most LEAVE_TIMEOUT_MS.
 function M.shutdown()
   shutting_down = true
   stop_reconnect()
-  if state.conn then
-    state.conn:close("Neovim is exiting")
+  drop_pending("Neovim is exiting")
+  local conn = leave("windowClosing", "Neovim is exiting")
+  if conn and not conn.closed then
+    vim.wait(M.LEAVE_TIMEOUT_MS + 100, function()
+      return conn.closed
+    end, 10)
   end
   require("contrepoint.transport").stop_listening()
 end

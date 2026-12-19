@@ -14,7 +14,7 @@ local log = require("contrepoint.log")
 
 local M = {}
 
-M.PLUGIN_VERSION = "0.1.2"
+M.PLUGIN_VERSION = "0.1.3"
 M.PROTOCOL_VERSION = 1
 
 -- VS Code's language ids where Neovim's filetype differs.
@@ -54,6 +54,24 @@ local function need_string(params, key)
   local v = params[key]
   if type(v) ~= "string" or v == "" then
     error(rpc.invalid_params(key .. " must be a non-empty string"))
+  end
+  return v
+end
+
+--- A path that reaches an Ex command (:drop, :edit, :cd): a control character (a line break) in it would end the
+--- command and start another, so it is refused here, whatever the app checked.
+local function need_path(params, key)
+  local v = need_string(params, key)
+  if v:find("%c") then
+    error(rpc.invalid_params(key .. " must not contain control characters"))
+  end
+  -- `term://...` opens a terminal (a command) and `+cmd` runs an Ex command, even in table form; blanks before either
+  -- change nothing.
+  if v:match("^%s*%a[%w+.-]*://") then
+    error(rpc.invalid_params(key .. " must be a file path, not a URI"))
+  end
+  if v:match("^%s*%+") then
+    error(rpc.invalid_params(key .. " must not start with +"))
   end
   return v
 end
@@ -111,7 +129,7 @@ function M.title_marker(workspace)
   return "[Contrepoint:" .. (workspace.name or "") .. "]"
 end
 
---- Makes a window on the file current: an existing one in this tab page, else the file window, else :drop.
+--- Makes a window on the file current: an existing one in this tab page, else the file window, else :drop's rule.
 local function show(path)
   local abs = paths.normalize(path)
   local buf = paths.find_buffer(abs, false)
@@ -122,12 +140,24 @@ local function show(path)
         return buf
       end
     end
+    -- In another tab page: that window, as :drop does.
+    local elsewhere = vim.fn.win_findbuf(buf)[1]
+    if elsewhere then
+      vim.api.nvim_set_current_win(elsewhere)
+      return buf
+    end
   end
   local win = events.file_window()
   if win and win ~= vim.api.nvim_get_current_win() then
     vim.api.nvim_set_current_win(win)
   end
-  require("contrepoint.open").edit("drop", abs)
+  -- :drop's rule, without :drop: it takes a file list, which Neovim expands (a backtick in the name would run a shell
+  -- command) and makes the argument list. The file goes in this window, which is split first when its buffer cannot
+  -- be left (changed, not hidden, in no other window).
+  local cur = vim.api.nvim_get_current_buf()
+  local stuck = vim.bo[cur].modified and not vim.o.hidden and vim.bo[cur].bufhidden ~= "hide"
+    and #vim.fn.win_findbuf(cur) <= 1
+  require("contrepoint.open").edit(stuck and "split" or "edit", abs)
   return vim.api.nvim_get_current_buf()
 end
 
@@ -135,8 +165,10 @@ local function visual_selection(win)
   if win ~= vim.api.nvim_get_current_win() then
     return nil
   end
+  -- Blockwise Visual mode (CTRL-V) is a rectangle, not one span of text: taken as one, a replace would overwrite
+  -- the text between its rows too. It counts as no selection.
   local mode = vim.fn.mode()
-  if mode ~= "v" and mode ~= "V" and mode ~= "\22" then
+  if mode ~= "v" and mode ~= "V" then
     return nil
   end
   local a = vim.fn.getpos("v")
@@ -154,6 +186,10 @@ local function visual_selection(win)
       return { sr = sr, sc = 0, er = er + 1, ec = 0, mode = mode }
     end
     return { sr = sr, sc = 0, er = er, ec = #(lines[#lines] or ""), mode = mode }
+  end
+  -- 'selection' exclusive: the character at the end is not selected.
+  if vim.o.selection == "exclusive" then
+    return { sr = sr, sc = sc, er = er, ec = math.min(ec, #(lines[#lines] or "")), mode = mode }
   end
   -- inclusive end: take the whole last character
   local last = lines[#lines] or ""
@@ -206,7 +242,7 @@ function M.protocol_mismatch(app_protocol, app_version)
     .. "update the app, then restart it. Some features may fail until then.", app, app_protocol, M.PROTOCOL_VERSION)
 end
 
-H["editor/hello"] = function(params)
+H["editor/hello"] = function(params, _, conn)
   state.app = { appVersion = params.appVersion, protocolVersion = params.protocolVersion, appPid = params.appPid }
   local mismatch = M.protocol_mismatch(params.protocolVersion, params.appVersion)
   if mismatch then
@@ -245,6 +281,9 @@ H["editor/hello"] = function(params)
       diagnosticsForUnopenedFiles = false,
       windowReload = false,
       clipboardPaste = true,
+      choose = true,
+      openFolder = true,
+      closeDocument = true,
     },
     reveal = true,
     reason = reason,
@@ -252,6 +291,11 @@ H["editor/hello"] = function(params)
     keys = M.hint_keys(),
   }
   vim.schedule(function()
+    -- Closed or replaced before this ran: the session the hello started is gone, and what waits for a hello waits for
+    -- the next one.
+    if conn and (state.conn ~= conn or conn.closed) then
+      return
+    end
     state.hello_done = true
     focus.set_title(marker)
     local queued = state.after_hello
@@ -301,7 +345,7 @@ H["editor/getActiveEditor"] = function()
 end
 
 H["editor/showDocument"] = function(params)
-  local path = need_string(params, "filePath")
+  local path = need_path(params, "filePath")
   local ok, buf = pcall(show, path)
   if not ok then
     error(rpc.error(rpc.INTERNAL_ERROR, "Could not open " .. path .. ": " .. tostring(buf)))
@@ -310,7 +354,7 @@ H["editor/showDocument"] = function(params)
 end
 
 H["editor/select"] = function(params)
-  local path = need_string(params, "filePath")
+  local path = need_path(params, "filePath")
   local range = need_range(params, "range")
   local ok, buf = pcall(show, path)
   if not ok then
@@ -463,6 +507,10 @@ H["editor/replaceSelection"] = function(params)
       exit_visual()
       vim.api.nvim_buf_set_text(buf, sel.sr, sel.sc, sel.er, sel.ec, new)
     else
+      -- No selection, or a blockwise one (left as no selection): the text goes in at the cursor, out of Visual mode.
+      if win == vim.api.nvim_get_current_win() then
+        exit_visual()
+      end
       local c = vim.api.nvim_win_get_cursor(win)
       vim.api.nvim_buf_set_text(buf, c[1] - 1, c[2], c[1] - 1, c[2], new)
     end
@@ -522,11 +570,66 @@ H["editor/confirm"] = function(params, reply)
   return rpc.ASYNC
 end
 
+H["editor/choose"] = function(params, reply)
+  if type(params.options) ~= "table" or #params.options == 0 then
+    error(rpc.invalid_params("options must be a non-empty list"))
+  end
+  ui.choose(tostring(params.question or ""), params.options, function(index)
+    reply(index == nil and vim.NIL or index)
+  end)
+  return rpc.ASYNC
+end
+
+--- Opens the folder as Neovim's project: a :cd (:tcd when this tab has its own folder), answered first. The
+--- DirChanged that follows reconnects for the new project as any :cd does (init._on_dir_changed).
+H["editor/openFolder"] = function(params, reply)
+  local folder = need_path(params, "path")
+  -- Only an absolute path reaches :cd: `:cd -` goes to the previous folder, a relative one depends on the current one.
+  if vim.fn.isabsolutepath(folder) ~= 1 then
+    error(rpc.invalid_params("path must be absolute"))
+  end
+  if vim.fn.isdirectory(folder) ~= 1 then
+    return false
+  end
+  reply(true)
+  vim.schedule(function()
+    -- Table form, `%` and `#` literal: nothing in the folder's name is parsed as Ex.
+    local cmd = vim.fn.haslocaldir(-1, 0) == 1 and "tcd" or "cd"
+    local ok, err = pcall(vim.cmd, { cmd = cmd, args = { folder }, magic = { file = false, bar = false } })
+    if not ok then
+      log.warn("Could not open %s: %s", folder, tostring(err))
+    end
+  end)
+  return rpc.ASYNC
+end
+
 H["editor/moveToTrash"] = function(params, reply)
   trash.move_to_trash(need_string(params, "filePath"), function(ok)
     reply(ok)
   end)
   return rpc.ASYNC
+end
+
+--- Closes the file's buffer only when it has no unsaved changes: the modified check and the delete run in this same
+--- main-loop step, and the delete is never forced, so nothing is asked, saved or lost.
+H["editor/closeDocument"] = function(params)
+  local path = need_string(params, "filePath")
+  if params.onlyIfUnmodified ~= true then
+    error(rpc.invalid_params("onlyIfUnmodified must be true"))
+  end
+  local buf = paths.find_buffer(path, false)
+  if not buf then
+    return { closed = false, reason = "notOpen" }
+  end
+  if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].modified then
+    return { closed = false, reason = "unsaved" }
+  end
+  local ok, err = pcall(vim.api.nvim_buf_delete, buf, { force = false })
+  if not ok then
+    log.warn("Could not close %s: %s", path, tostring(err))
+    return { closed = false }
+  end
+  return { closed = true }
 end
 
 H["editor/getDocumentSymbols"] = function(params, reply)
@@ -558,7 +661,7 @@ H["editor/getProblems"] = function()
 end
 
 H["editor/getFileDiagnostics"] = function(params)
-  return diagnostics.for_file(need_string(params, "filePath"))
+  return diagnostics.answer_for_file(need_string(params, "filePath"))
 end
 
 H["editor/findDeclarationFiles"] = function(params, reply)
@@ -569,8 +672,8 @@ H["editor/findDeclarationFiles"] = function(params, reply)
 end
 
 H["editor/showDiff"] = function(params)
-  local left = need_string(params, "leftPath")
-  local right = need_string(params, "rightPath")
+  local left = need_path(params, "leftPath")
+  local right = need_path(params, "rightPath")
   local ok, err = pcall(ui.show_diff, left, right, params.title, params.leftLabel, params.rightLabel)
   if not ok then
     error(rpc.error(rpc.INTERNAL_ERROR, "Could not open the diff: " .. tostring(err)))
@@ -593,6 +696,15 @@ H["editor/reveal"] = function(params, reply)
   end)
   return rpc.ASYNC
 end
+
+--- The app's notifications. `editor/detached`: the app's Hands client left this session (the connection stays):
+--- what it showed or watched here is dropped, as a close would, rather than left behind for no one.
+M.notifications = {
+  ["editor/detached"] = function()
+    highlight.clear()
+    events.set_watched({})
+  end,
+}
 
 --- Every method this plugin answers (for tests and :checkhealth).
 function M.methods()

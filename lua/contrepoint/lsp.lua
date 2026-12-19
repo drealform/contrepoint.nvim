@@ -30,12 +30,13 @@ local function timeout_ms()
   return config.options.lsp_timeout_ms or 10000
 end
 
---- Sends one request with a timeout; `cb(result_or_nil)` runs once on the main loop.
+--- Sends one request with a timeout; `cb(result_or_nil, answered)` runs once on the main loop. `answered` tells a
+--- server's own null result (true) from an error, a timeout or a request that could not be sent (false).
 function M.request(client, method, params, bufnr, cb, ms)
   local done = false
   local timer = vim.uv.new_timer()
   local req_id
-  local function finish(result)
+  local function finish(result, answered)
     if done then
       return
     end
@@ -44,14 +45,14 @@ function M.request(client, method, params, bufnr, cb, ms)
       timer:stop()
       timer:close()
     end
-    cb(result)
+    cb(result, answered == true)
   end
   local ok, sent, id = pcall(client_request, client, method, params, function(err, result)
     if err then
       log.debug("%s from %s: %s", method, client.name, tostring(err.message or err))
       finish(nil)
     else
-      finish(result)
+      finish(result, true)
     end
   end, bufnr)
   if not ok or not sent then
@@ -113,8 +114,17 @@ function M.with_buffer(path, method, cb, wait_ms)
       cb(nil, {})
       return
     end
+    -- bufadd() returns a buffer already named so (listed, merely not loaded): that one is the user's and stays in
+    -- the buffer list; only a buffer made here is kept out of it.
+    local made = paths.find_buffer(abs, false) == nil
     buf = vim.fn.bufadd(abs)
-    vim.bo[buf].buflisted = false
+    if made then
+      vim.bo[buf].buflisted = false
+      -- No swap file for a buffer only read here: another Neovim opening the file would find it and ask.
+      vim.bo[buf].swapfile = false
+    end
+    -- bufload() never asks about a swap file already there (one of another Neovim's, or left by a crash): it loads
+    -- the file anyway (:help bufload()), so nothing here waits on the ATTENTION prompt.
     pcall(vim.fn.bufload, buf)
   end
   local waited = 0
@@ -266,22 +276,35 @@ local function usable(buf)
   return buf ~= nil and vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_is_loaded(buf)
 end
 
---- `cb(result, buf, client)`; the result is nil when no server answered or the buffer went away meanwhile.
+--- `cb(result, buf, client)`; the result is nil when no server answered or the buffer went away meanwhile. The
+--- servers are asked in turn until one gives symbols (one may fail or time out while another, e.g. a linter's, has
+--- none to give).
 local function raw_symbols(path, cb)
   M.with_buffer(path, "textDocument/documentSymbol", function(buf, clients)
     if not usable(buf) or #clients == 0 then
       cb(nil)
       return
     end
-    local client = clients[1]
     local params = { textDocument = { uri = vim.uri_from_bufnr(buf) } }
-    M.request(client, "textDocument/documentSymbol", params, buf, function(result)
-      if not usable(buf) then
+    local i = 0
+    local function ask_next()
+      i = i + 1
+      local client = clients[i]
+      if not client then
         cb(nil)
         return
       end
-      cb(result, buf, client)
-    end)
+      M.request(client, "textDocument/documentSymbol", params, buf, function(result)
+        if not usable(buf) then
+          cb(nil)
+        elseif result == nil then
+          ask_next()
+        else
+          cb(result, buf, client)
+        end
+      end)
+    end
+    ask_next()
   end)
 end
 
@@ -427,9 +450,11 @@ local function add_sites(acc, seen, locations, max_sites, exclude)
   end
 end
 
---- Runs textDocument/references for each target ({ client, uri, position }) and unites the sites.
+--- Runs textDocument/references for each target ({ client, uri, position }) and unites the sites; nil when no request
+--- was answered (the app takes an empty list as "no references", nil as "unknown").
 local function references_for(targets, max_sites, cb)
   local acc, seen, exclude = {}, {}, {}
+  local any_answered = false
   for _, t in ipairs(targets) do
     exclude[paths.key(vim.uri_to_fname(t.uri)) .. ":" .. t.position.line] = true
   end
@@ -438,7 +463,7 @@ local function references_for(targets, max_sites, cb)
     i = i + 1
     local t = targets[i]
     if not t or #acc >= max_sites then
-      cb(acc)
+      cb(any_answered and acc or nil)
       return
     end
     local fname = vim.uri_to_fname(t.uri)
@@ -448,7 +473,8 @@ local function references_for(targets, max_sites, cb)
       position = t.position,
       context = { includeDeclaration = false },
     }
-    M.request(t.client, "textDocument/references", params, bufnr, function(result)
+    M.request(t.client, "textDocument/references", params, bufnr, function(result, answered)
+      any_answered = any_answered or answered
       add_sites(acc, seen, result, max_sites, exclude)
       next_target()
     end)
@@ -547,19 +573,32 @@ function M.find_references_in_file(path, symbol_path, max_sites, cb)
       cb(nil)
       return
     end
+    -- The references come from a server that offers them: the symbols' own when it does, else another one attached
+    -- (with none, the symbols' server is asked anyway, and a failure answers null).
+    local refs_clients = clients_for(buf, "textDocument/references")
+    local refs_client = refs_clients[1] or client
+    for _, c in ipairs(refs_clients) do
+      if c.id == client.id then
+        refs_client = c
+        break
+      end
+    end
     local uri = vim.uri_from_bufnr(buf)
     local targets = {}
     if #result > 0 and result[1].location ~= nil then
       -- SymbolInformation: nest by ranges for the paths (columns stay in the client's encoding: no lines given).
       local tree = M.convert_symbols(result, nil, "utf-16")
       for _, f in ipairs(M.find_in_tree(tree, wanted)) do
-        targets[#targets + 1] = { client = client, uri = uri,
-          position = name_position(uri, f.sym.range, wanted[#wanted], encoding(client)) }
+        targets[#targets + 1] = { client = refs_client, uri = uri,
+          position = name_position(uri, f.sym.range, wanted[#wanted], encoding(refs_client)) }
       end
     else
       for _, f in ipairs(M.find_in_tree(result, wanted)) do
         local r = f.sym.selectionRange or f.sym.range
-        targets[#targets + 1] = { client = client, uri = uri, position = r.start }
+        -- Another server's columns may count in another encoding: the name is found again on the line instead.
+        local position = refs_client.id == client.id and r.start
+          or name_position(uri, r, wanted[#wanted], encoding(refs_client))
+        targets[#targets + 1] = { client = refs_client, uri = uri, position = position }
       end
     end
     if #targets == 0 then

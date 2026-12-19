@@ -11,15 +11,21 @@ local function swapped_file(name, keep_running)
   local f = assert(io.open(path, "w"))
   f:write("held\n")
   f:close()
+  -- The marker is written after :preserve, so the change is in the swap file before anything stops this Neovim (the
+  -- swap file itself appears as soon as the file loads, before the change).
+  local ready = dir .. "/ready"
   local job = vim.fn.jobstart({ vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE",
     "--cmd", "set directory=" .. vim.fn.fnameescape(dir) .. "// swapfile updatecount=200",
-    "-c", "normal! iunsaved ", "-c", "preserve", path })
+    "-c", "normal! iunsaved ", "-c", "preserve",
+    "-c", "call writefile([], " .. vim.fn.string(ready) .. ")", path })
   T.ok(job > 0, "the second Neovim started")
   T.wait(function()
-    return #vim.fn.glob(dir .. "/*.sw?", false, true) > 0
-  end, 10000, "its swap file")
+    return vim.uv.fs_stat(ready) ~= nil and #vim.fn.glob(dir .. "/*.sw?", false, true) > 0
+  end, 10000, "its swap file, with the change preserved")
   if not keep_running then
-    vim.fn.jobstop(job)
+    -- A real crash: jobstop first closes the job's input, and a Neovim that sees it end can shut down and delete
+    -- its swap file (it did on macOS). A killed process runs no cleanup (TerminateProcess on Windows).
+    vim.uv.kill(vim.fn.jobpid(job), "sigkill")
     vim.fn.jobwait({ job }, 5000)
     T.ok(#vim.fn.glob(dir .. "/*.sw?", false, true) > 0, "the swap file outlives the killed Neovim")
     job = nil
@@ -92,6 +98,116 @@ T.test("a file with no swap file opens as before", function()
   local f = assert(io.open(path, "w"))
   f:write("free\n")
   f:close()
-  open.edit("drop", path)
+  open.edit("edit", path)
   T.eq(paths.key(path), paths.key(vim.api.nvim_buf_get_name(0)))
+end)
+
+T.test("showDocument follows :drop: a window in another tab page is gone to; a buffer that cannot be left is split", function()
+  local show = require("contrepoint.host").handlers["editor/showDocument"]
+  vim.cmd("silent! %bwipeout!")
+  local target = T.tmp .. "/drop_target.txt"
+  local f = assert(io.open(target, "w"))
+  f:write("t\n")
+  f:close()
+  local buf = T.file("drop_first.txt", "x\n")
+  show({ filePath = target })
+  local target_buf = vim.api.nvim_get_current_buf()
+  vim.cmd("tabnew")
+  show({ filePath = target })
+  T.eq(1, vim.fn.tabpagenr(), "back in the tab page showing it")
+  T.eq(target_buf, vim.api.nvim_get_current_buf())
+  vim.cmd("tabonly")
+
+  -- A changed buffer with 'nohidden' in no other window: :edit would refuse (E37), so the window is split.
+  vim.api.nvim_set_current_buf(buf)
+  vim.cmd("only")
+  vim.cmd("silent! bwipeout " .. target_buf)
+  local hidden = vim.o.hidden
+  vim.o.hidden = false
+  local ok, err = pcall(function()
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "changed" })
+    show({ filePath = target })
+    T.eq(2, #vim.api.nvim_tabpage_list_wins(0), "split")
+    T.eq(paths.key(target), paths.key(vim.api.nvim_buf_get_name(0)))
+    T.ok(#vim.fn.win_findbuf(buf) == 1, "the changed buffer is still shown")
+  end)
+  vim.o.hidden = hidden
+  vim.bo[buf].modified = false
+  vim.cmd("only")
+  T.ok(ok, err)
+end)
+
+
+T.test("lsp: a file with a crashed Neovim's swap file is loaded for a server without the swap prompt", function()
+  local lsp = require("contrepoint.lsp")
+  local path, dir = swapped_file("held_for_lsp.lua", false)
+  local real_get = vim.lsp.get_clients
+  vim.lsp.get_clients = function()
+    return { { name = "fake", id = 9007, config = {} } }
+  end
+  local asked
+  local group = vim.api.nvim_create_augroup("ContrepointTestSwapAsk", { clear = true })
+  with_swap(dir, false, function()
+    -- Registered after the plugin's own: a prompt would be answered here (quit) instead of holding the test.
+    vim.api.nvim_create_autocmd("SwapExists", {
+      group = group,
+      callback = function()
+        asked = true
+        vim.v.swapchoice = "q"
+      end,
+    })
+    local got
+    lsp.with_buffer(path, "textDocument/documentSymbol", function(b)
+      got = b or false
+    end, 300)
+    T.wait(function()
+      return got ~= nil
+    end, 2000, "an answer")
+    T.ok(got, "a buffer")
+    T.eq(nil, asked, "no swap prompt")
+    T.eq({ "held" }, vim.api.nvim_buf_get_lines(got, 0, -1, false))
+    T.eq(false, vim.bo[got].swapfile)
+  end)
+  vim.api.nvim_del_augroup_by_id(group)
+  vim.lsp.get_clients = real_get
+end)
+
+T.test("lsp: a buffer of the user's, unloaded, with a crashed Neovim's swap file loads without the swap prompt", function()
+  -- bufload() never asks about a swap file (:help bufload()): the user's buffer is loaded as it is, swap file kept.
+  local lsp = require("contrepoint.lsp")
+  local path, dir = swapped_file("users_held_for_lsp.lua", false)
+  local real_get = vim.lsp.get_clients
+  vim.lsp.get_clients = function()
+    return { { name = "fake", id = 9008, config = {} } }
+  end
+  local asked
+  local group = vim.api.nvim_create_augroup("ContrepointTestSwapAskUsers", { clear = true })
+  local ok, err = pcall(with_swap, dir, false, function()
+    -- A prompt would be answered here (quit) instead of holding the test.
+    vim.api.nvim_create_autocmd("SwapExists", {
+      group = group,
+      callback = function()
+        asked = true
+        vim.v.swapchoice = "q"
+      end,
+    })
+    local users = vim.fn.bufadd(path)
+    vim.bo[users].buflisted = true
+    T.ok(not vim.api.nvim_buf_is_loaded(users), "listed, not loaded")
+    local got
+    lsp.with_buffer(path, "textDocument/documentSymbol", function(b)
+      got = b or false
+    end, 300)
+    T.wait(function()
+      return got ~= nil
+    end, 2000, "an answer")
+    T.eq(nil, asked, "no swap prompt")
+    T.eq(users, got, "the user's buffer")
+    T.eq({ "held" }, vim.api.nvim_buf_get_lines(got, 0, -1, false))
+    T.eq(true, vim.bo[got].buflisted, "still listed")
+    T.eq(true, vim.bo[got].swapfile, "its swap file setting kept")
+  end)
+  vim.api.nvim_del_augroup_by_id(group)
+  vim.lsp.get_clients = real_get
+  T.ok(ok, err)
 end)

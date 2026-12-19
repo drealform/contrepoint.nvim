@@ -50,9 +50,9 @@ function M.utf16_len(line)
   return M.byte_to_utf16(line, #line)
 end
 
---- Splits text sent by the app into lines; `\r\n` and `\n` both end a line.
+--- Splits text sent by the app into lines; `\r\n`, `\n` and a lone `\r` (old Mac) each end a line.
 function M.split_lines(s)
-  s = s:gsub("\r\n", "\n")
+  s = s:gsub("\r\n", "\n"):gsub("\r", "\n")
   return vim.split(s, "\n", { plain = true })
 end
 
@@ -180,6 +180,9 @@ function M.apply_edit(buf, range, text, expected)
       if #new > 1 and new[#new] == "" then
         table.remove(new)
         vim.api.nvim_buf_set_lines(buf, 0, -1, true, new)
+        -- The text ends with a line ending: written without 'fixeol' the buffer's own 'eol' decides, and an empty
+        -- file read with 'nofixeol' has it off.
+        vim.bo[buf].eol = true
       else
         vim.api.nvim_buf_set_lines(buf, 0, -1, true, new)
         set_no_final_eol(buf)

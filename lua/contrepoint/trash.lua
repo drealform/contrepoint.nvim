@@ -120,7 +120,8 @@ local function trash_now(file_path, abs, native, win, cb)
     cb(false)
     return
   end
-  if vim.uv.fs_stat(abs) == nil then
+  -- lstat: a link is trashed itself, even one whose target is gone.
+  if vim.uv.fs_lstat(abs) == nil then
     cb(false)
     return
   end
@@ -139,7 +140,7 @@ local function trash_now(file_path, abs, native, win, cb)
   end
   local ok, err = pcall(vim.system, command.cmd, { env = env, text = true, timeout = 30000 }, function(res)
     vim.schedule(function()
-      local gone = vim.uv.fs_stat(abs) == nil
+      local gone = vim.uv.fs_lstat(abs) == nil
       if res.code ~= 0 or not gone then
         log.warn("%s could not trash %s: %s", command.name, file_path, (res.stderr or ""):sub(1, 300))
       end

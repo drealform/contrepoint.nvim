@@ -1,7 +1,8 @@
 -- :Contrepoint install: downloads the app from the project's newest GitHub release, as the VS Code and Visual Studio
 -- extensions do. It reads the release's contrepoint-manifest.json, picks the build for this system, asks before
--- downloading, checks the file's SHA-256 against the manifest and unpacks it under <root>/app/<version>/<build>/,
--- where the launcher finds it. Only on the user's command: nothing downloads on its own.
+-- downloading, checks the file's SHA-256 against the manifest and unpacks it under <shared>/app/<version>/<build>/, the
+-- folder every editor shares (M.roots), where the launcher finds it. Only on the user's command: nothing downloads on
+-- its own.
 local config = require("contrepoint.config")
 local log = require("contrepoint.log")
 
@@ -76,6 +77,63 @@ function M.curl_args(url, max_bytes, extra)
   return args
 end
 
+--- A version's numbers and pre-release (nil for none), or nil when `name` is not a version: major.minor.patch, then
+--- possibly -<pre-release> and +<build>, and nothing else (a "1.0.3.bak" folder is not one).
+function M.parse_version(name)
+  if type(name) ~= "string" then
+    return nil
+  end
+  local a, b, c, rest = name:match("^(%d+)%.(%d+)%.(%d+)(.*)$")
+  if not a then
+    return nil
+  end
+  local pre = rest:match("^%-([%w%.%-]+)")
+  local after = pre and rest:sub(#pre + 2) or rest
+  if after ~= "" and not after:match("^%+[%w%.%-]+$") then
+    return nil
+  end
+  return { tonumber(a), tonumber(b), tonumber(c) }, pre
+end
+
+function M.is_version(name)
+  return M.parse_version(name) ~= nil
+end
+
+--- Semantic version order: < 0, 0 or > 0 as `a` is older than, the same as or newer than `b`. A pre-release ranks
+--- below its release; pre-releases compare part by part, numbers below words. Text that is not a version compares as
+--- text.
+function M.compare_versions(a, b)
+  local x, xpre = M.parse_version(a)
+  local y, ypre = M.parse_version(b)
+  if not x or not y then
+    return a == b and 0 or (tostring(a) < tostring(b) and -1 or 1)
+  end
+  for i = 1, 3 do
+    if x[i] ~= y[i] then
+      return x[i] < y[i] and -1 or 1
+    end
+  end
+  if not xpre or not ypre then
+    return (xpre and -1 or 0) + (ypre and 1 or 0)
+  end
+  local xs, ys = vim.split(xpre, ".", { plain = true }), vim.split(ypre, ".", { plain = true })
+  for i = 1, math.min(#xs, #ys) do
+    local xn, yn = xs[i]:match("^%d+$") and tonumber(xs[i]), ys[i]:match("^%d+$") and tonumber(ys[i])
+    if xs[i] ~= ys[i] then
+      if xn and yn then
+        if xn ~= yn then
+          return xn < yn and -1 or 1
+        end
+      elseif xn or yn then
+        return xn and -1 or 1
+      else
+        return xs[i] < ys[i] and -1 or 1
+      end
+    end
+  end
+  return #xs == #ys and 0 or (#xs < #ys and -1 or 1)
+end
+
 --- The manifest, or nil and why it is not one.
 function M.parse_manifest(text)
   local clean = (text or ""):gsub("^\239\187\191", "")
@@ -86,7 +144,7 @@ function M.parse_manifest(text)
   if data.schema ~= 1 then
     return nil, "the release manifest has an unknown schema (" .. tostring(data.schema) .. ")"
   end
-  if type(data.version) ~= "string" or not data.version:match("^%d+%.%d+%.%d+[%w%.%-]*$") then
+  if not M.is_version(data.version) then
     return nil, "the release manifest has no version"
   end
   if type(data.files) ~= "table" then
@@ -146,7 +204,11 @@ end
 
 --- Where one version and build is kept unpacked.
 function M.install_folder(root, version, file)
-  return string.format("%s/app/%s/%s-%s", root, version, file.kind, file.platform)
+  return string.format("%s/app/%s/%s", root, version, M.build_name(file))
+end
+
+function M.build_name(file)
+  return file.kind .. "-" .. file.platform
 end
 
 local PROGRAMS = { "Contrepoint.Godot.exe", "Contrepoint.Wpf.exe" }
@@ -200,23 +262,92 @@ end
 -- The install
 -- ---------------------------------------------------------------------------------------------------------------
 
---- `cb(root_or_nil, err)`: %LOCALAPPDATA%\Contrepoint\Neovim on Windows (and from WSL, the Windows one, where the
---- Windows app has to be), Neovim's data folder elsewhere.
-function M.root(cb)
+--- The folder every editor (Neovim, VS Code, Visual Studio) keeps the app in on macOS and Linux, the one the app's own
+--- logs use: ~/Library/Application Support/Contrepoint, or $XDG_DATA_HOME/Contrepoint (~/.local/share/Contrepoint).
+function M.unix_shared_root()
+  local home = vim.uv.os_homedir()
+  if config.is_mac() then
+    return home .. "/Library/Application Support/Contrepoint"
+  end
+  local xdg = vim.env.XDG_DATA_HOME
+  return ((xdg and xdg ~= "") and xdg or (home .. "/.local/share")) .. "/Contrepoint"
+end
+
+--- `cb(roots_or_nil, err)`: `roots.shared`, the folder every editor keeps the app in (%LOCALAPPDATA%\Contrepoint on
+--- Windows and from WSL, the Windows one, where the Windows app has to be; else M.unix_shared_root()), and `roots.own`,
+--- where this plugin put it up to 0.1.2 (%LOCALAPPDATA%\Contrepoint\Neovim, else stdpath("data")/contrepoint): still
+--- read, and emptied into the shared folder.
+function M.roots(cb)
   if config.is_windows() then
     local lad = vim.env.LOCALAPPDATA
-    if lad then
-      cb((lad:gsub("\\", "/")) .. "/Contrepoint/Neovim")
+    if lad and lad ~= "" then
+      local shared = (lad:gsub("\\", "/"):gsub("/+$", "")) .. "/Contrepoint"
+      cb({ shared = shared, own = shared .. "/Neovim" })
     else
       cb(nil, "%LOCALAPPDATA% is not set")
     end
   elseif config.is_wsl() then
     require("contrepoint.transport").resolve_local_app_data(function(lad, err)
-      cb(lad and (lad .. "/Contrepoint/Neovim") or nil, err)
+      cb(lad and { shared = lad .. "/Contrepoint", own = lad .. "/Contrepoint/Neovim" } or nil, err)
     end)
   else
-    cb(vim.fn.stdpath("data") .. "/contrepoint")
+    cb({ shared = M.unix_shared_root(), own = vim.fn.stdpath("data") .. "/contrepoint" })
   end
+end
+
+--- On Windows and from WSL, the Windows user's %LOCALAPPDATA% as this Neovim sees it: the environment's on Windows,
+--- the one transport.resolve_local_app_data found from WSL (nil until it ran). Nil when it is not known.
+function M.local_app_data()
+  local lad
+  if config.is_windows() then
+    lad = vim.env.LOCALAPPDATA
+  elseif config.is_wsl() then
+    lad = require("contrepoint.transport").local_app_data
+  end
+  return (lad and lad ~= "") and lad or nil
+end
+
+--- %LOCALAPPDATA%\Contrepoint as M.path_key gives it, or nil when %LOCALAPPDATA% is not known.
+local function windows_shared_key()
+  local lad = M.local_app_data()
+  return lad and (M.path_key(lad):gsub("/+$", "") .. "/contrepoint") or nil
+end
+
+--- Whether `root` (a folder holding an app/ folder) is one the editors install into: the shared folder or an editor's
+--- own folder of before (%LOCALAPPDATA%\Contrepoint or %LOCALAPPDATA%\Contrepoint\<editor>, none while %LOCALAPPDATA%
+--- is not known; elsewhere M.unix_shared_root() or this plugin's stdpath("data")/contrepoint).
+function M.is_app_root(root)
+  root = root:gsub("\\", "/"):gsub("/+$", "")
+  if config.is_windows() or config.is_wsl() then
+    local base = windows_shared_key()
+    if not base then
+      return false
+    end
+    local key = M.path_key(root)
+    if key == base then
+      return true
+    end
+    local editor = key:sub(1, #base + 1) == base .. "/" and key:sub(#base + 2) or nil
+    return editor ~= nil and editor ~= "" and not editor:find("/", 1, true)
+  end
+  return root == M.unix_shared_root() or root == vim.fn.stdpath("data") .. "/contrepoint"
+end
+
+--- The shared root that `root` (the folder holding an app/ folder) was replaced by, when it is this plugin's own folder
+--- of 0.1.2 and before; nil for any other folder (the shared one, another editor's).
+function M.shared_for_own(root)
+  root = root:gsub("\\", "/"):gsub("/+$", "")
+  if config.is_windows() or config.is_wsl() then
+    local base = windows_shared_key()
+    if base and M.path_key(root) == base .. "/neovim" then
+      return root:sub(1, #root - #"/Neovim")
+    end
+    return nil
+  end
+  if root == vim.fn.stdpath("data") .. "/contrepoint" then
+    return M.unix_shared_root()
+  end
+  return nil
 end
 
 local function run(cmd, opts, cb)
@@ -268,10 +399,20 @@ function M.unpack(archive, folder, cb)
   local cmd
   if config.is_wsl() then
     -- The Windows build is a zip, which GNU tar cannot read; Windows' own tar can, given Windows paths.
+    -- A failed wslpath prints its error, not a path: given to tar as one, it would fail with a misleading message.
     local function win(p)
-      return vim.trim(vim.fn.system({ "wslpath", "-w", p }))
+      local out = vim.trim(vim.fn.system({ "wslpath", "-w", p }))
+      if vim.v.shell_error ~= 0 or out == "" then
+        return nil
+      end
+      return out
     end
-    cmd = { "/mnt/c/Windows/System32/tar.exe", "-xf", win(archive), "-C", win(folder) }
+    local win_archive, win_folder = win(archive), win(folder)
+    if not win_archive or not win_folder then
+      cb(false, "wslpath could not map " .. (win_archive and folder or archive) .. " to a Windows path")
+      return
+    end
+    cmd = { "/mnt/c/Windows/System32/tar.exe", "-xf", win_archive, "-C", win_folder }
   elseif config.is_mac() and archive:match("%.zip$") then
     cmd = { "ditto", "-x", "-k", archive, folder }
   elseif config.is_windows() then
@@ -299,6 +440,116 @@ local function remove(path)
   if vim.uv.fs_stat(path) then
     vim.fn.delete(path, "rf")
   end
+end
+
+local function random_hex()
+  return ((vim.uv.random(4) or tostring(vim.uv.hrtime())):gsub(".", function(c)
+    return string.format("%02x", c:byte())
+  end))
+end
+
+--- The file in a version folder whose time says when an editor last started that version.
+M.LAST_USED = "last-used"
+--- A version no editor started for this long is removed after the next install.
+M.REMOVE_UNUSED_AFTER = 30 * 24 * 60 * 60
+
+--- Touches the version folder's last-used marker.
+function M.mark_used(version_dir)
+  local fd = vim.uv.fs_open(version_dir .. "/" .. M.LAST_USED, "w", 420)
+  if fd then
+    vim.uv.fs_write(fd, os.date("!%Y-%m-%dT%H:%M:%SZ"))
+    vim.uv.fs_close(fd)
+  end
+end
+
+--- Whether a version folder holds an app: a build folder (<kind>-<platform>, no dot; not a partial unpack or leftover of
+--- any editor) or, in the old flat layout, the program itself.
+function M.has_app(version_dir)
+  local handle = vim.uv.fs_scandir(version_dir)
+  while handle do
+    local name, kind = vim.uv.fs_scandir_next(handle)
+    if not name then
+      break
+    end
+    if kind == "directory" and not name:find(".", 1, true) or vim.tbl_contains(PROGRAMS, name) then
+      return true
+    end
+  end
+  return false
+end
+
+--- Whether a program in `folder` runs: one that cannot be opened for writing, which Windows refuses while it runs (and
+--- Linux: ETXTBSY). Renaming the folder does not tell: Windows renames a running program's folder. Programs are the
+--- .exe files, Linux .x86_64 ones and those of a macOS .app (Contents/MacOS); on macOS a running program can be opened,
+--- so there only M.running_programs (Windows) or nothing sees one. A folder that cannot be listed, other than a missing
+--- one, counts as running: what it holds is not known.
+function M.has_running_program(folder)
+  local function walk(dir, depth)
+    local handle, _, code = vim.uv.fs_scandir(dir)
+    if not handle then
+      return code ~= "ENOENT"
+    end
+    while true do
+      local name, kind = vim.uv.fs_scandir_next(handle)
+      if not name then
+        break
+      end
+      local full = dir .. "/" .. name
+      if kind == "directory" then
+        if depth > 0 and walk(full, depth - 1) then
+          return true
+        end
+      elseif name:lower():match("%.exe$") or name:match("%.x86_64$") or vim.fs.basename(dir) == "MacOS" then
+        local fd = vim.uv.fs_open(full, "r+", 0)
+        if not fd then
+          return true
+        end
+        vim.uv.fs_close(fd)
+      end
+    end
+    return false
+  end
+  return walk(folder, 6)
+end
+
+--- Moves the build `build` of `version` from `own`/app into `shared`/app (both folders holding an app/ folder) when the
+--- shared folder lacks it. `holds_program(folder)` says whether a build folder holds the program. Returns the build
+--- folder to use: the shared one when its program is there, else the old one (kept where it is when its app runs, it
+--- is on another drive or a shared folder without the program is in the way); nil when neither has the program.
+function M.adopt(own, shared, version, build, holds_program)
+  local from = string.format("%s/app/%s/%s", own, version, build)
+  local to = string.format("%s/app/%s/%s", shared, version, build)
+  local function holds(folder)
+    return vim.uv.fs_stat(folder) ~= nil and holds_program(folder) and true or false
+  end
+  if holds(to) then
+    return to
+  end
+  if not holds(from) then
+    return nil
+  end
+  if vim.uv.fs_stat(to) then
+    log.info("The app of Contrepoint %s stays in %s: %s is there without its program", version, from, to)
+    return from
+  end
+  if M.has_running_program(from) then
+    log.info("The app of Contrepoint %s stays in %s: it is running", version, from)
+    return from
+  end
+  vim.fn.mkdir(vim.fs.dirname(to), "p")
+  local moved, err = vim.uv.fs_rename(from, to)
+  if not moved then
+    if holds(to) then
+      return to -- another editor moved it first
+    end
+    log.info("The app of Contrepoint %s stays in %s: it could not be moved to %s (%s)", version, from, to, tostring(err))
+    return from
+  end
+  log.info("Moved the app of Contrepoint %s to the shared folder %s", version, to)
+  if not M.has_app(vim.fs.dirname(from)) then
+    remove(vim.fs.dirname(from))
+  end
+  return to
 end
 
 --- A path compared as Windows compares paths: lower case, forward slashes, and from WSL a Windows path as WSL sees it.
@@ -336,58 +587,88 @@ function M.running_programs(cb)
     end)
 end
 
---- Removes the installed versions under <root>/app other than `keep`, except one holding a program in `running` (its
---- files are in use: on Windows only the open ones would refuse, and the rest of the app would go). Returns the
---- versions removed and those kept.
-function M.remove_old_versions(root, keep, running)
+--- Whether no editor started the version in `version_dir` for M.REMOVE_UNUSED_AFTER: its marker is older. A missing
+--- marker is written now, so such a version goes only after that time.
+function M.unused_long_enough(version_dir, now)
+  local stat = vim.uv.fs_stat(version_dir .. "/" .. M.LAST_USED)
+  if not stat then
+    M.mark_used(version_dir)
+    return false
+  end
+  return (now or os.time()) - stat.mtime.sec > M.REMOVE_UNUSED_AFTER
+end
+
+--- Removes the versions under each of `roots`' app folders, other than `keep`, that no editor started for
+--- M.REMOVE_UNUSED_AFTER, except one holding a program in `running` (its files are in use: on Windows only the open
+--- ones would refuse, and the rest of the app would go) or one M.has_running_program sees. A version folder is renamed
+--- aside before it is deleted, so a deletion cut short leaves no half version. Returns the versions removed and those
+--- kept (in use).
+function M.remove_old_versions(roots, keep, running, now)
   local removed, kept = {}, {}
   local busy = vim.tbl_map(M.path_key, running or {})
-  for _, dir in ipairs(vim.fn.glob(root .. "/app/*", false, true)) do
-    local version = vim.fs.basename(dir)
-    if version ~= keep and vim.fn.isdirectory(dir) == 1 then
-      local prefix = M.path_key(dir) .. "/"
-      local in_use = vim.iter(busy):any(function(b)
-        return b:sub(1, #prefix) == prefix
-      end)
-      if in_use or vim.fn.delete(dir, "rf") ~= 0 then
-        kept[#kept + 1] = version
-      else
-        removed[#removed + 1] = version
+  for _, root in ipairs(type(roots) == "table" and roots or { roots }) do
+    local app = root .. "/app"
+    for _, dir in ipairs(vim.fn.glob(app .. "/.remove-*", true, true)) do
+      remove(dir) -- left by a removal that could not finish
+    end
+    for _, dir in ipairs(vim.fn.glob(app .. "/*", true, true)) do
+      local version = vim.fs.basename(dir)
+      if version ~= keep and M.is_version(version) and vim.fn.isdirectory(dir) == 1
+        and M.unused_long_enough(dir, now) then
+        local prefix = M.path_key(dir) .. "/"
+        local in_use = vim.iter(busy):any(function(b)
+          return b:sub(1, #prefix) == prefix
+        end)
+        local aside = app .. "/.remove-" .. version .. "-" .. random_hex()
+        if in_use or M.has_running_program(dir) or not vim.uv.fs_rename(dir, aside) then
+          kept[#kept + 1] = version
+        else
+          remove(aside)
+          removed[#removed + 1] = version
+        end
       end
     end
   end
   return removed, kept
 end
 
---- After an install: the older versions go, unless their app is running or the running apps cannot be listed.
-local function clean_up(root, keep, done)
+--- After an install: the versions no editor started for 30 days go (in the shared folder and this plugin's own old
+--- one), unless their app is running or the running apps cannot be listed.
+local function clean_up(roots, keep, done)
   M.running_programs(function(running)
     if not running then
       log.info("Older app versions kept: the running apps could not be listed")
       done()
       return
     end
-    local removed, kept = M.remove_old_versions(root, keep, running)
+    local removed, kept = M.remove_old_versions({ roots.shared, roots.own }, keep, running)
     if #removed > 0 then
-      log.info("Removed older app versions: %s", table.concat(removed, ", "))
+      log.info("Removed app versions not started for 30 days: %s", table.concat(removed, ", "))
     end
     if #kept > 0 then
-      log.info("Kept older app versions (running or in use): %s; the next install tries again", table.concat(kept, ", "))
+      log.info("Kept app versions in use: %s; the next install tries again", table.concat(kept, ", "))
     end
     done()
   end)
 end
 
---- Moves the unpacked `partial` folder to `target`, replacing what is there without losing it on a failure: the old
---- folder is renamed aside first (a rename onto an existing folder fails on Windows), put back when the new one cannot
---- take its place, and removed only once it has. Returns true, or nil and the error.
-function M.move_into_place(partial, target)
+--- Moves the unpacked `partial` folder (a build for `platform`) to `target`. A target holding the program is kept and
+--- `partial` removed: another editor installed the build first, and its app may be running. A target without the
+--- program (removed by antivirus or by hand) is replaced without losing it on a failure: it is renamed aside first (a
+--- rename onto an existing folder fails on Windows), put back when the new one cannot take its place, and removed only
+--- once it has. When `partial` cannot take the place because another editor put its build there meanwhile, that build
+--- is kept. Returns "moved" or "reused", or nil and the error.
+function M.move_into_place(partial, target, platform)
+  local function reuse()
+    remove(partial)
+    return "reused"
+  end
+  if M.find_program(target, platform) then
+    return reuse()
+  end
   local aside
   if vim.uv.fs_stat(target) then
-    local suffix = (vim.uv.random(4) or tostring(vim.uv.hrtime())):gsub(".", function(c)
-      return string.format("%02x", c:byte())
-    end)
-    aside = target .. ".old" .. suffix
+    aside = target .. ".old" .. random_hex()
     local moved, merr = vim.uv.fs_rename(target, aside)
     if not moved then
       return nil, "could not move the installed copy aside: " .. tostring(merr)
@@ -395,6 +676,12 @@ function M.move_into_place(partial, target)
   end
   local renamed, rerr = vim.uv.fs_rename(partial, target)
   if not renamed then
+    if M.find_program(target, platform) then
+      if aside then
+        remove(aside)
+      end
+      return reuse()
+    end
     if aside then
       local back, berr = vim.uv.fs_rename(aside, target)
       if not back then
@@ -406,22 +693,33 @@ function M.move_into_place(partial, target)
   if aside then
     remove(aside)
   end
-  return true
+  return "moved"
 end
 
---- Downloads, checks and unpacks `file` of `manifest` into its install folder under `root`; `done(program)` after.
-function M.download_and_unpack(root, manifest, file, done)
+--- Downloads, checks and unpacks `file` of `manifest` into its install folder under `roots.shared`; `done(program)`
+--- after. The download and the unpack go beside the build's folder under names of their own, so two editors installing
+--- the same version at once do not meet.
+function M.download_and_unpack(roots, manifest, file, done)
   local base = M.base_url()
   local url = M.file_url(base, manifest.version, file.name)
-  local target = M.install_folder(root, manifest.version, file)
-  local downloads = root .. "/download"
-  local archive = downloads .. "/" .. file.name
-  local partial = target .. ".partial"
-  vim.fn.mkdir(downloads, "p")
-  remove(archive)
-  remove(partial)
+  local target = M.install_folder(roots.shared, manifest.version, file)
+  local version_dir = vim.fs.dirname(target)
+  local token = random_hex()
+  local archive = version_dir .. "/.download-" .. token .. "-" .. file.name
+  local partial = target .. ".partial-" .. token
+  vim.fn.mkdir(version_dir, "p")
+  -- Marked from the start, so another editor's clean-up does not take the folder while this download runs.
+  M.mark_used(version_dir)
+  local function failed(msg)
+    -- A failed install leaves no marked version without an app, and no empty folder.
+    if not M.has_app(version_dir) then
+      vim.uv.fs_unlink(version_dir .. "/" .. M.LAST_USED)
+      vim.uv.fs_rmdir(version_dir)
+    end
+    fail(msg)
+  end
   if not M.is_allowed_url(url) then
-    fail("refusing to download from " .. url .. ": only HTTPS, or HTTP to this machine")
+    failed("refusing to download from " .. url .. ": only HTTPS, or HTTP to this machine")
     return
   end
   notify(string.format("downloading %s %s…", file.name, manifest.version))
@@ -430,13 +728,13 @@ function M.download_and_unpack(root, manifest, file, done)
   run(M.curl_args(url, 1024 * 1024 * 1024, { "-o", archive }), { text = true }, function(res)
     if res.code ~= 0 then
       remove(archive)
-      fail("could not download " .. url .. ": " .. vim.trim(res.stderr or ""))
+      failed("could not download " .. url .. ": " .. vim.trim(res.stderr or ""))
       return
     end
     M.sha256(archive, function(hex, err)
       if hex ~= file.sha256 then
         remove(archive)
-        fail(err or string.format("%s does not match its checksum (expected SHA-256 %s, got %s); it was deleted",
+        failed(err or string.format("%s does not match its checksum (expected SHA-256 %s, got %s); it was deleted",
           file.name, file.sha256, tostring(hex)))
         return
       end
@@ -445,21 +743,26 @@ function M.download_and_unpack(root, manifest, file, done)
         local program = ok and M.find_program(partial, file.platform) or nil
         if not program then
           remove(partial)
-          fail(uerr or (file.name .. " holds no Contrepoint program"))
+          failed(uerr or (file.name .. " holds no Contrepoint program"))
           return
         end
-        local renamed, rerr = M.move_into_place(partial, target)
-        if not renamed then
+        local placed, rerr = M.move_into_place(partial, target, file.platform)
+        if not placed then
           remove(partial)
-          fail("could not move the app into place: " .. tostring(rerr))
+          failed("could not move the app into place: " .. tostring(rerr))
           return
         end
         program = M.find_program(target, file.platform)
         if program and file.platform ~= "win-x64" then
           vim.uv.fs_chmod(program, 493) -- 0755: an archive may not keep the executable bit
         end
-        log.info("Installed Contrepoint %s (%s) at %s", manifest.version, file.name, tostring(program))
-        clean_up(root, manifest.version, function()
+        M.mark_used(version_dir)
+        if placed == "reused" then
+          log.info("Contrepoint %s was installed at %s by another editor meanwhile; using it", manifest.version, tostring(program))
+        else
+          log.info("Installed Contrepoint %s (%s) at %s", manifest.version, file.name, tostring(program))
+        end
+        clean_up(roots, manifest.version, function()
           done(program)
         end)
       end)
@@ -479,8 +782,8 @@ function M.run(opts)
     notify("curl is needed to download the app", vim.log.levels.ERROR)
     return
   end
-  M.root(function(root, rerr)
-    if not root then
+  M.roots(function(roots, rerr)
+    if not roots then
       fail(rerr or "no folder to install into")
       return
     end
@@ -505,8 +808,11 @@ function M.run(opts)
         fail(string.format("the release %s has no app for %s", manifest.version, platform))
         return
       end
-      local target = M.install_folder(root, manifest.version, file)
-      local existing = M.find_program(target, file.platform)
+      -- Already there, in the shared folder or (moved into it) in this plugin's own folder of 0.1.2 and before.
+      local folder = M.adopt(roots.own, roots.shared, manifest.version, M.build_name(file), function(f)
+        return M.find_program(f, file.platform) ~= nil
+      end)
+      local existing = folder and M.find_program(folder, file.platform)
       if existing then
         notify(string.format("Contrepoint %s is already installed (%s)", manifest.version, existing))
         if opts.done then
@@ -515,7 +821,7 @@ function M.run(opts)
         return
       end
       local function go()
-        M.download_and_unpack(root, manifest, file, function(program)
+        M.download_and_unpack(roots, manifest, file, function(program)
           notify(string.format("installed Contrepoint %s; :Contrepoint connect starts it", manifest.version))
           if opts.done then
             opts.done(program)

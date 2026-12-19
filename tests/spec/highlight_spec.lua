@@ -49,6 +49,61 @@ T.test("confirm answers asynchronously from a floating picker", function()
   T.eq(false, answer, "closing the picker declines")
 end)
 
+T.test("choose answers the picked index asynchronously, nil when closed", function()
+  local ui = require("contrepoint.ui")
+  local answer, done
+  local function cb(index)
+    answer, done = index, true
+  end
+  ui.choose("Use the repository?", { "Use it", "Open it", "Never ask" }, cb)
+  T.eq(nil, done, "returns before the user picks")
+  vim.api.nvim_feedkeys("3", "x", false)
+  T.eq(2, answer)
+  answer, done = nil, nil
+  ui.choose("Again?", { "a", "b" }, cb)
+  vim.api.nvim_feedkeys("1", "x", false)
+  T.eq(0, answer)
+  answer, done = "unset", nil
+  ui.choose("Closed?", { "a", "b", "c" }, cb)
+  vim.api.nvim_feedkeys("q", "x", false)
+  T.eq(true, done)
+  T.eq(nil, answer, "closing the picker answers nil")
+end)
+
+T.test("choose answers the index picked among options that read alike", function()
+  local ui = require("contrepoint.ui")
+  local answer
+  ui.choose("Which one?", { "Same", "Same", "Other" }, function(index)
+    answer = index
+  end)
+  vim.api.nvim_feedkeys("2", "x", false)
+  T.eq(1, answer, "the second of two equal labels, by key")
+  answer = nil
+  ui.choose("Which one?", { "Same", "Same" }, function(index)
+    answer = index
+  end)
+  vim.api.nvim_feedkeys("j\r", "x", false)
+  T.eq(1, answer, "the second of two equal labels, by cursor")
+end)
+
+T.test("editor/choose replies with the index, or null when closed", function()
+  local host = require("contrepoint.host")
+  local reply_value, replied
+  local r = host.handlers["editor/choose"]({ question = "Which?", options = { "x", "y" } }, function(v)
+    reply_value, replied = v, true
+  end)
+  T.eq(require("contrepoint.rpc").ASYNC, r)
+  vim.api.nvim_feedkeys("2", "x", false)
+  T.eq(1, reply_value)
+  replied = nil
+  host.handlers["editor/choose"]({ question = "Which?", options = { "x", "y" } }, function(v)
+    reply_value, replied = v, true
+  end)
+  vim.api.nvim_feedkeys("q", "x", false)
+  T.eq(true, replied)
+  T.eq(vim.NIL, reply_value)
+end)
+
 T.test("showDiff opens both files in diff mode in a new tab with labels", function()
   local _, left = T.file("d1.txt", "a\nb\n")
   local _, right = T.file("d2.txt", "a\nc\n")
@@ -62,4 +117,13 @@ T.test("showDiff opens both files in diff mode in a new tab with labels", functi
   T.eq("My change — Before", vim.wo[wins[1]].winbar)
   T.eq("My change — After", vim.wo[wins[2]].winbar)
   vim.cmd("tabclose")
+end)
+
+T.test("editor/choose without options is invalid params", function()
+  local rpc = require("contrepoint.rpc")
+  for _, params in ipairs({ {}, { options = {} }, { options = "x" } }) do
+    local ok, err = pcall(host.handlers["editor/choose"], params, function() end)
+    T.ok(not ok)
+    T.eq(rpc.INVALID_PARAMS, type(err) == "table" and err.code or err, vim.inspect(params))
+  end
 end)

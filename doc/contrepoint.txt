@@ -77,16 +77,21 @@ project as it is.
                           build for this system (or with `app_build` "wpf",
                           the Windows WPF build). Its SHA-256 is checked
                           against the release's manifest before it is kept.
-                          It goes to %LOCALAPPDATA%\Contrepoint\Neovim on
-                          Windows and from WSL (the Windows app), else
-                          stdpath("data")/contrepoint. Needs curl and tar.
+                          It goes to the folder every editor shares:
+                          %LOCALAPPDATA%\Contrepoint\app on Windows and from
+                          WSL (the Windows app), else Contrepoint/app in
+                          ~/.local/share ($XDG_DATA_HOME) or, on macOS,
+                          ~/Library/Application Support. Needs curl and tar.
                           Run it again to update: a newer release goes
-                          beside the old one, which is then removed unless
-                          its app is running. When the app and the plugin
-                          speak different protocol versions, connecting
-                          says which one to update.
+                          beside the old one, which is removed after an
+                          install once no editor started it for 30 days
+                          and its app is not running. When the app and
+                          the plugin speak different protocol versions,
+                          connecting says which one to update.
 :Contrepoint disconnect   End the session. Nothing reconnects until the next
-                          connect.
+                          connect. The app hears that Neovim left (as
+                          when Neovim exits or the project changes), so
+                          it reports no lost connection.
 :Contrepoint status       Show the connection.
 :Contrepoint log          Show the plugin's log in a scratch buffer.
 
@@ -129,6 +134,16 @@ wsl_discovery_dir     (default nil) Where the WSL discovery file goes;
                       %LOCALAPPDATA%\Contrepoint\wsl when nil. For an app
                       started with --profile-root <root>, use that profile's
                       folder: <root>\Contrepoint\wsl, as a WSL path.
+pipe_token_dir        (default nil) Windows: where the app keeps its editor
+                      pipe's token file; %LOCALAPPDATA%\Contrepoint\pipe
+                      when nil. For an app started with --profile-root
+                      <root>: <root>\Contrepoint\pipe. Only the app's
+                      hello that carries its token is answered (another
+                      user's program may have taken the pipe's name first).
+                      No file, or one that cannot be read: nothing is
+                      answered, and you are told once to update or restart
+                      the app (it is older than the plugin, or not started
+                      for this profile); the pipe is tried again quietly.
 lsp_timeout_ms        (default 10000) Longest wait for one language server
                       request.
 log_level             (default vim.log.levels.WARN) Log lines at this level

@@ -183,12 +183,13 @@ def main():
     conn.notify("editor/auth", {"token": info["token"]})
     hello = conn.result("editor/hello", {"appVersion": "1.0.2", "protocolVersion": 1, "appPid": 4242})
     check(hello["hostKind"] == "neovim" and hello["hostName"] == "Neovim", "hello: host kind and name")
-    check(hello["protocolVersion"] == 1 and hello["pluginVersion"] == "0.1.2", "hello: versions")
+    check(hello["protocolVersion"] == 1 and hello["pluginVersion"] == "0.1.3", "hello: versions")
     check(hello["reason"] == "startup", "hello: reason startup (auto-connect)")
     check(hello["reveal"] is True, "hello: reveal")
     check(hello["capabilities"] == {"decorations": True, "diffView": True, "reliableSaveSignal": True,
                                      "problemsPush": True, "diagnosticsForUnopenedFiles": False,
-                                     "windowReload": False, "clipboardPaste": True}, "hello: capabilities")
+                                     "windowReload": False, "clipboardPaste": True, "choose": True,
+                                     "openFolder": True, "closeDocument": True}, "hello: capabilities")
     ws = hello["workspace"]
     check(len(ws["roots"]) == 1 and ws["roots"][0].startswith("/") and ws["name"], "hello: one workspace root")
     check(hello["titleMarker"] == f"[Contrepoint:{ws['name']}]", "hello: title marker")
@@ -252,6 +253,10 @@ def main():
     with open(path, encoding="utf-8", newline="") as fh:
         check(fh.read() == "héllo 😀 ONE\nline two typed\n", "the file on disk")
     check(conn.result("editor/getDirtyFiles") == [], "getDirtyFiles empty after the save")
+
+    # No language server or linter serves the file: its diagnostics say so, and the app need not wait for any.
+    check(conn.result("editor/getFileDiagnostics", {"filePath": path}) == {"diagnostics": [], "noSource": True},
+          "getFileDiagnostics: noSource for a plain buffer")
 
     # Errors.
     resp = conn.request("editor/noSuchMethod")

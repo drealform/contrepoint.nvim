@@ -11,10 +11,19 @@ function M.swap_message(path, swapname)
     path, swapname or "?")
 end
 
---- Runs `cmd` (an Ex command taking a file, such as "drop" or "rightbelow vsplit") on `path`, without the file-info
---- message. Errors when a swap file stopped it. A choice already made (another plugin's SwapExists handler, or
+--- Runs `cmd` (an Ex command taking one file, such as "edit", "split" or "vsplit"; `split` a split modifier such as
+--- "belowright") on `path`, without the file-info message. Errors when a swap file stopped it, or for a path with a
+--- control character, a URI scheme or a leading "+". A choice already made (another plugin's SwapExists handler, or
 --- 'shortmess' holding A, which edits without asking) is left as it is.
-function M.edit(cmd, path)
+function M.edit(cmd, path, split)
+  -- The path comes from the app: a line break in it would end the Ex command and run the next line (`!` a shell
+  -- command). The command is also given in table form, never as a string, so nothing in the path is parsed as Ex.
+  -- A URI scheme (`term://` starts a terminal, whatever magic says) or a leading `+` (`+cmd` runs an Ex command) is
+  -- refused too, after blanks as well. A Windows drive (C:/x, C:\x) has no "//" after its colon and passes.
+  if type(path) ~= "string" or path == "" or path:find("%c") or path:match("^%s*%a[%w+.-]*://")
+    or path:match("^%s*%+") then
+    error("not a file path: " .. vim.inspect(path), 0)
+  end
   local stopped
   local group = vim.api.nvim_create_augroup("ContrepointSwapCheck", { clear = true })
   vim.api.nvim_create_autocmd("SwapExists", {
@@ -33,7 +42,14 @@ function M.edit(cmd, path)
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     existed[buf] = true
   end
-  local ok, err = pcall(vim.cmd, "silent " .. cmd .. " " .. vim.fn.fnameescape(path))
+  -- magic.file off: `%`, `#`, `` ` `` and wildcards in the path are taken literally. Only commands taking one file
+  -- may be given: a file list (:drop, :args) is expanded whatever magic says, and a backtick runs a shell command.
+  local ok, err = pcall(vim.cmd, {
+    cmd = cmd,
+    args = { path },
+    mods = { silent = true, split = split },
+    magic = { file = false, bar = false },
+  })
   pcall(vim.api.nvim_del_augroup_by_id, group)
   if stopped then
     -- Neovim names a buffer after the file before asking (an empty one it reuses, or a new one), and the window may be

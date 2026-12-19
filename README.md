@@ -35,10 +35,10 @@ The app has no installer of its own. Get it one of these ways:
 - **`:Contrepoint install`** downloads it from the newest release of [drealform/contrepoint](https://github.com/drealform/contrepoint/releases):
   the cross-platform (Godot) build for your system, or on Windows the WPF build with `app_build = "wpf"`. It says which
   version and how big before it downloads, checks the file's SHA-256 against the release's manifest, and unpacks it
-  under `%LOCALAPPDATA%\Contrepoint\Neovim` on Windows (and from WSL, which gets the Windows app) or Neovim's data
-  folder (`stdpath("data")/contrepoint`) on macOS and Linux. It needs `curl` and `tar`, which Windows 10+, macOS and
-  Linux ship with.
-- The VS Code or Visual Studio extension's download: the plugin finds the Visual Studio one on its own.
+  into the folder every editor shares, `%LOCALAPPDATA%\Contrepoint\app` on Windows (and from WSL, which gets the
+  Windows app), `~/.local/share/Contrepoint/app` on Linux and `~/Library/Application Support/Contrepoint/app` on
+  macOS. It needs `curl` and `tar`, which Windows 10+, macOS and Linux ship with.
+- The VS Code or Visual Studio extension's download: the plugin finds it on its own.
 - A build of your own, or a release zip unpacked by hand: set `app_path`.
 
 Then `:Contrepoint connect` starts the app and connects. A running app is used as it is.
@@ -47,9 +47,11 @@ Then `:Contrepoint connect` starts the app and connects. A running app is used a
 
 - The plugin: your plugin manager's update (`:Lazy update`, `vim.pack.update()`).
 - The app: run `:Contrepoint install` again. A newer release goes beside the installed one, and the next start uses it;
-  the older versions it installed are then removed, except one whose app is still running (the next install removes
-  it). Nothing checks for updates on its own.
-- When the app and the plugin speak different versions of their protocol, connecting says which one to update.
+  versions no editor started for 30 days are then removed, except one whose app is still running. Nothing checks for
+  updates on its own.
+- When the app and the plugin speak different versions of their protocol, connecting says which one to update. On
+  Windows the plugin does not answer an app older than itself (it sends no pipe token): it says once to update or
+  restart the app.
 
 ## Use
 
@@ -58,7 +60,7 @@ Then `:Contrepoint connect` starts the app and connects. A running app is used a
 | `:Contrepoint connect` | Connects to the app (starting it when it is installed and not running); when already connected, asks the app to attach to this Neovim |
 | `:Contrepoint focus` | Brings the app forward (connecting, and starting it, first when needed) |
 | `:Contrepoint install` | Downloads the app from the newest release (asks first) |
-| `:Contrepoint disconnect` | Ends the session |
+| `:Contrepoint disconnect` | Ends the session; the app hears that Neovim left (no *Connection lost*) and waits for an editor |
 | `:Contrepoint status` | Shows the connection |
 | `:Contrepoint log` | Shows the plugin's log |
 

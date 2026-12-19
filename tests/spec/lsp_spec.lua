@@ -165,3 +165,134 @@ T.test("a client that answers at once: the reply comes once, no timer is left to
   T.eq(1, calls)
   T.eq({ "x" }, got)
 end)
+
+--- Runs `fn` with lsp.with_buffer answering `buf` and `clients`, and lsp.request answering through `answer(client,
+--- method, params, cb)`; every request is recorded in the returned list.
+local function with_scripted_server(buf, clients, answer, fn)
+  local real_with, real_request = lsp.with_buffer, lsp.request
+  local requests = {}
+  lsp.with_buffer = function(_, _, cb)
+    cb(buf, clients)
+  end
+  lsp.request = function(client, method, params, _, cb)
+    requests[#requests + 1] = { client = client.name, method = method, params = params }
+    vim.schedule(function()
+      answer(client, method, params, cb)
+    end)
+  end
+  local ok, err = pcall(fn, requests)
+  lsp.with_buffer, lsp.request = real_with, real_request
+  T.ok(ok, err)
+end
+
+local function wait_answer(start)
+  local done, result = false, "unset"
+  start(function(res)
+    done, result = true, res
+  end)
+  T.wait(function()
+    return done
+  end, 2000, "answered")
+  return result
+end
+
+local SYMBOLS = { { name = "A", kind = 5, range = r(0, 0, 0, 24), selectionRange = r(0, 6, 0, 7), children = {
+  { name = "B", kind = 6, range = r(0, 10, 0, 22), selectionRange = r(0, 15, 0, 16) },
+} } }
+
+T.test("references in a file: null when no request was answered, [] when the server found none", function()
+  local buf, path = T.file("refs_unknown.cs", "class A { void B() {} }\n")
+  local client = { name = "fake", id = 9001, offset_encoding = "utf-16" }
+  for _, case in ipairs({
+    { "failed or timed out", function(cb) cb(nil, false) end, nil },
+    { "answered null", function(cb) cb(nil, true) end, {} },
+    { "answered []", function(cb) cb({}, true) end, {} },
+  }) do
+    with_scripted_server(buf, { client }, function(_, method, _, cb)
+      if method == "textDocument/documentSymbol" then
+        cb(SYMBOLS, true)
+      else
+        case[2](cb)
+      end
+    end, function()
+      local result = wait_answer(function(done)
+        lsp.find_references_in_file(path, "A.B", 10, done)
+      end)
+      T.eq(case[3], result, case[1])
+    end)
+  end
+end)
+
+T.test("document symbols: a server that fails is passed over for the next one", function()
+  local buf, path = T.file("symbols_next.cs", "class A { void B() {} }\n")
+  local clients = { { name = "broken", id = 9002 }, { name = "good", id = 9003 } }
+  with_scripted_server(buf, clients, function(client, _, _, cb)
+    if client.name == "broken" then
+      cb(nil, false)
+    else
+      cb(SYMBOLS, true)
+    end
+  end, function(requests)
+    local result = wait_answer(function(done)
+      lsp.document_symbols(path, done)
+    end)
+    T.eq("A", result and result[1].name)
+    T.eq({ "broken", "good" }, { requests[1].client, requests[2].client })
+  end)
+end)
+
+T.test("references in a file go to a server offering them, at the name found on the line", function()
+  local buf, path = T.file("refs_other.cs", "class A { void B() {} }\n")
+  local symbols_only = { name = "symbols", id = 9004, offset_encoding = "utf-16" }
+  local refs = { name = "refs", id = 9005, offset_encoding = "utf-8" }
+  local real_get = vim.lsp.get_clients
+  vim.lsp.get_clients = function(filter)
+    return (filter and filter.method == "textDocument/references") and { refs } or {}
+  end
+  local ok, err = pcall(with_scripted_server, buf, { symbols_only }, function(_, method, _, cb)
+    if method == "textDocument/documentSymbol" then
+      cb(SYMBOLS, true)
+    else
+      cb({ { uri = vim.uri_from_fname(T.tmp .. "/user.cs"), range = r(3, 0, 3, 1) } }, true)
+    end
+  end, function(requests)
+    local result = wait_answer(function(done)
+      lsp.find_references_in_file(path, "A.B", 10, done)
+    end)
+    T.eq(1, #(result or {}))
+    T.eq("refs", requests[2].client)
+    T.eq({ line = 0, character = 15 }, requests[2].params.position)
+  end)
+  vim.lsp.get_clients = real_get
+  T.ok(ok, err)
+end)
+
+T.test("a file loaded for a server: a buffer the user listed stays listed, one made for it is not", function()
+  local listed = T.tmp .. "/listed_unloaded.cs"
+  local fresh = T.tmp .. "/fresh_unloaded.cs"
+  for _, p in ipairs({ listed, fresh }) do
+    local f = assert(io.open(p, "wb"))
+    f:write("class A {}\n")
+    f:close()
+  end
+  vim.cmd("badd " .. vim.fn.fnameescape(listed))
+  local user_buf = vim.fn.bufnr(listed)
+  T.ok(vim.bo[user_buf].buflisted and not vim.api.nvim_buf_is_loaded(user_buf), "listed, not loaded")
+  local real_get = vim.lsp.get_clients
+  vim.lsp.get_clients = function()
+    return { { name = "fake", id = 9006, config = {} } }
+  end
+  local ok, err = pcall(function()
+    for _, case in ipairs({ { listed, true }, { fresh, false } }) do
+      local got = wait_answer(function(done)
+        lsp.with_buffer(case[1], "textDocument/documentSymbol", function(b)
+          done(b or false)
+        end, 300)
+      end)
+      T.ok(got, "a buffer for " .. case[1])
+      T.eq(case[2], vim.bo[got].buflisted, case[1])
+    end
+  end)
+  vim.lsp.get_clients = real_get
+  T.ok(ok, err)
+end)

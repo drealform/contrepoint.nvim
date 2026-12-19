@@ -148,3 +148,60 @@ T.test("a :cd to another project reconnects; :lcd, the same project and the home
     error(err, 0)
   end
 end)
+
+T.test("editor/openFolder answers first, then :cd's into the folder, and the DirChanged reconnects", function()
+  local init = require("contrepoint")
+  local state = require("contrepoint.state")
+  local host = require("contrepoint.host")
+  local rpc = require("contrepoint.rpc")
+  local saved = { conn = state.conn, hello = state.hello_done, project = state.project, connect = init.connect,
+    disconnect = init.disconnect }
+  local calls = {}
+  init.connect = function(opts)
+    calls[#calls + 1] = "connect:" .. tostring(opts and opts.reason)
+  end
+  init.disconnect = function()
+    calls[#calls + 1] = "disconnect"
+  end
+  -- The plugin's own DirChanged handler, as setup() registers it (unless an earlier spec ran setup()).
+  local have, existing = pcall(vim.api.nvim_get_autocmds, { group = "contrepoint", event = "DirChanged" })
+  local group
+  if not have or #existing == 0 then
+    group = vim.api.nvim_create_augroup("contrepoint_open_folder_spec", { clear = true })
+    vim.api.nvim_create_autocmd("DirChanged", { group = group, callback = function(ev)
+      init._on_dir_changed(ev.match)
+    end })
+  end
+  local ok, err = pcall(function()
+    with(home, repo .. "/src", nil, function()
+      state.conn, state.hello_done = { closed = false }, true
+      state.project = workspace.resolve()
+
+      local missing = host.handlers["editor/openFolder"]({ path = plain .. "/missing" }, function()
+        error("a missing folder is answered at once")
+      end)
+      T.eq(false, missing)
+
+      local answers = {}
+      local r = host.handlers["editor/openFolder"]({ path = plain }, function(v)
+        answers[#answers + 1] = v
+        T.eq({}, calls, "answered before the :cd")
+      end)
+      T.eq(rpc.ASYNC, r)
+      T.eq({ true }, answers)
+      T.wait(function()
+        return #calls >= 2
+      end, 1000, "disconnect, then connect: " .. vim.inspect(calls))
+      T.eq({ "disconnect", "connect:startup" }, calls)
+      T.eq(paths.key(plain), paths.key(workspace.current_dir()))
+    end)
+  end)
+  if group then
+    vim.api.nvim_del_augroup_by_id(group)
+  end
+  state.conn, state.hello_done, state.project = saved.conn, saved.hello, saved.project
+  init.connect, init.disconnect = saved.connect, saved.disconnect
+  if not ok then
+    error(err, 0)
+  end
+end)

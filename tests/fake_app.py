@@ -8,6 +8,7 @@ import glob
 import json
 import os
 import queue
+import re
 import socket
 import subprocess
 import sys
@@ -22,6 +23,13 @@ def check(cond, what):
     print(("ok   " if cond else "FAIL ") + what, flush=True)
     if not cond:
         failures.append(what)
+
+
+def plugin_version():
+    """The plugin's public version (init.lua): the hello carries the same one, set in host.lua."""
+    init = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lua", "contrepoint", "init.lua")
+    with open(init, encoding="utf-8") as f:
+        return re.search(r'^M\.version = "([^"]+)"', f.read(), re.M).group(1)
 
 
 def find_discovery(timeout=15):
@@ -183,7 +191,7 @@ def main():
     conn.notify("editor/auth", {"token": info["token"]})
     hello = conn.result("editor/hello", {"appVersion": "1.0.2", "protocolVersion": 1, "appPid": 4242})
     check(hello["hostKind"] == "neovim" and hello["hostName"] == "Neovim", "hello: host kind and name")
-    check(hello["protocolVersion"] == 1 and hello["pluginVersion"] == "0.1.3", "hello: versions")
+    check(hello["protocolVersion"] == 1 and hello["pluginVersion"] == plugin_version(), "hello: versions")
     check(hello["reason"] == "startup", "hello: reason startup (auto-connect)")
     check(hello["reveal"] is True, "hello: reveal")
     check(hello["capabilities"] == {"decorations": True, "diffView": True, "reliableSaveSignal": True,

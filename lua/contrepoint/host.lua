@@ -14,7 +14,7 @@ local log = require("contrepoint.log")
 
 local M = {}
 
-M.PLUGIN_VERSION = "0.1.3"
+M.PLUGIN_VERSION = "0.1.4"
 M.PROTOCOL_VERSION = 1
 
 -- VS Code's language ids where Neovim's filetype differs.
@@ -129,6 +129,52 @@ function M.title_marker(workspace)
   return "[Contrepoint:" .. (workspace.name or "") .. "]"
 end
 
+--- Opens the file in the current window by :drop's rule, without :drop: it takes a file list, which Neovim expands (a
+--- backtick in the name would run a shell command) and makes the argument list. The window is split first when its
+--- buffer cannot be left (changed, not hidden, in no other window).
+local function open_here(abs)
+  local cur = vim.api.nvim_get_current_buf()
+  local stuck = vim.bo[cur].modified and not vim.o.hidden and vim.bo[cur].bufhidden ~= "hide"
+    and #vim.fn.win_findbuf(cur) <= 1
+  require("contrepoint.open").edit(stuck and "split" or "edit", abs)
+end
+
+--- Shows the file without leaving the current window, a terminal that keeps the keyboard; returns its buffer and window.
+--- INVARIANT: the current window never changes, not even for a moment that ends Terminal mode: nvim_win_call only.
+local function show_beside(path)
+  local abs = paths.normalize(path)
+  local buf = paths.find_buffer(abs, false)
+  if buf then
+    local win
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      if vim.api.nvim_win_get_buf(w) == buf then
+        win = w
+        break
+      end
+    end
+    win = win or vim.fn.win_findbuf(buf)[1]
+    if win then
+      return buf, win
+    end
+  end
+  local code = events.file_window()
+  local win
+  vim.api.nvim_win_call(code or vim.api.nvim_get_current_win(), function()
+    if code then
+      open_here(abs)
+    else
+      require("contrepoint.open").edit("vsplit", abs, "leftabove")
+    end
+    buf, win = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
+  end)
+  return buf, win
+end
+
+--- Whether a request leaves the keyboard where it is: a direct apply asks it, and the user is in a terminal (the app's).
+local function keeps_focus(params)
+  return params.keepFocus == true and vim.bo[vim.api.nvim_get_current_buf()].buftype == "terminal"
+end
+
 --- Makes a window on the file current: an existing one in this tab page, else the file window, else :drop's rule.
 local function show(path)
   local abs = paths.normalize(path)
@@ -151,13 +197,7 @@ local function show(path)
   if win and win ~= vim.api.nvim_get_current_win() then
     vim.api.nvim_set_current_win(win)
   end
-  -- :drop's rule, without :drop: it takes a file list, which Neovim expands (a backtick in the name would run a shell
-  -- command) and makes the argument list. The file goes in this window, which is split first when its buffer cannot
-  -- be left (changed, not hidden, in no other window).
-  local cur = vim.api.nvim_get_current_buf()
-  local stuck = vim.bo[cur].modified and not vim.o.hidden and vim.bo[cur].bufhidden ~= "hide"
-    and #vim.fn.win_findbuf(cur) <= 1
-  require("contrepoint.open").edit(stuck and "split" or "edit", abs)
+  open_here(abs)
   return vim.api.nvim_get_current_buf()
 end
 
@@ -346,7 +386,7 @@ end
 
 H["editor/showDocument"] = function(params)
   local path = need_path(params, "filePath")
-  local ok, buf = pcall(show, path)
+  local ok, buf = pcall(keeps_focus(params) and show_beside or show, path)
   if not ok then
     error(rpc.error(rpc.INTERNAL_ERROR, "Could not open " .. path .. ": " .. tostring(buf)))
   end
@@ -356,11 +396,12 @@ end
 H["editor/select"] = function(params)
   local path = need_path(params, "filePath")
   local range = need_range(params, "range")
-  local ok, buf = pcall(show, path)
+  local keep = keeps_focus(params)
+  local ok, buf, beside = pcall(keep and show_beside or show, path)
   if not ok then
     error(rpc.error(rpc.INTERNAL_ERROR, "Could not open " .. path .. ": " .. tostring(buf)))
   end
-  local win = vim.api.nvim_get_current_win()
+  local win = beside or vim.api.nvim_get_current_win()
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local eol = text.final_eol(buf)
   local n = #lines
@@ -376,6 +417,14 @@ H["editor/select"] = function(params)
     return r, c
   end
   local sr, sc = clamp(range.start)
+  if keep then
+    -- The cursor only: Visual mode belongs to the current window, which stays the terminal.
+    vim.api.nvim_win_call(win, function()
+      vim.api.nvim_win_set_cursor(win, { sr + 1, sc })
+      vim.cmd("normal! zz")
+    end)
+    return vim.NIL
+  end
   local er, ec = clamp(range["end"])
   exit_visual()
   if sr == er and sc == ec then

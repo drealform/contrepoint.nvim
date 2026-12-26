@@ -295,6 +295,27 @@ function M.roots(cb)
   end
 end
 
+--- The other editors' own folders of 1.0.2 and before (each holding an app/ folder), given M.roots' `roots`: Visual
+--- Studio's %LOCALAPPDATA%\Contrepoint\VisualStudio on Windows and from WSL, and the VS Code extension's storage
+--- (<Code's user folder>/User/globalStorage/drealform.contrepoint: %APPDATA%\Code, ~/Library/Application Support/Code,
+--- $XDG_CONFIG_HOME/Code). Their old versions are cleaned up with the shared ones: those editors may never install again.
+function M.other_roots(roots)
+  local vscode = "/Code/User/globalStorage/drealform.contrepoint"
+  if config.is_windows() or config.is_wsl() then
+    local appdata = config.is_windows() and vim.env.APPDATA
+    -- From WSL only %LOCALAPPDATA% is known: %APPDATA% is its Roaming sibling.
+    appdata = (appdata and appdata ~= "") and (appdata:gsub("\\", "/"):gsub("/+$", ""))
+      or (vim.fs.dirname(vim.fs.dirname(roots.shared)) .. "/Roaming")
+    return { roots.shared .. "/VisualStudio", appdata .. vscode }
+  end
+  local home = vim.uv.os_homedir()
+  if config.is_mac() then
+    return { home .. "/Library/Application Support" .. vscode }
+  end
+  local xdg = vim.env.XDG_CONFIG_HOME
+  return { ((xdg and xdg ~= "") and xdg or (home .. "/.config")) .. vscode }
+end
+
 --- On Windows and from WSL, the Windows user's %LOCALAPPDATA% as this Neovim sees it: the environment's on Windows,
 --- the one transport.resolve_local_app_data found from WSL (nil until it ran). Nil when it is not known.
 function M.local_app_data()
@@ -448,20 +469,6 @@ local function random_hex()
   end))
 end
 
---- The file in a version folder whose time says when an editor last started that version.
-M.LAST_USED = "last-used"
---- A version no editor started for this long is removed after the next install.
-M.REMOVE_UNUSED_AFTER = 30 * 24 * 60 * 60
-
---- Touches the version folder's last-used marker.
-function M.mark_used(version_dir)
-  local fd = vim.uv.fs_open(version_dir .. "/" .. M.LAST_USED, "w", 420)
-  if fd then
-    vim.uv.fs_write(fd, os.date("!%Y-%m-%dT%H:%M:%SZ"))
-    vim.uv.fs_close(fd)
-  end
-end
-
 --- Whether a version folder holds an app: a build folder (<kind>-<platform>, no dot; not a partial unpack or leftover of
 --- any editor) or, in the old flat layout, the program itself.
 function M.has_app(version_dir)
@@ -571,7 +578,7 @@ function M.running_programs(cb)
   local ps = config.is_windows() and "powershell.exe" or "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
   run({ ps, "-NoProfile", "-NonInteractive", "-Command",
     -- none running is not a failure: Get-Process then sets the exit code, hence exit 0
-    "Get-Process -Name Contrepoint.Godot,Contrepoint.Wpf -ErrorAction SilentlyContinue | ForEach-Object { $_.Path }; exit 0" },
+    "Get-Process -Name Contrepoint.Godot,Contrepoint.Wpf,Contrepoint.Terminal -ErrorAction SilentlyContinue | ForEach-Object { $_.Path }; exit 0" },
     { text = true }, function(res)
       if res.code ~= 0 then
         cb(nil)
@@ -587,25 +594,16 @@ function M.running_programs(cb)
     end)
 end
 
---- Whether no editor started the version in `version_dir` for M.REMOVE_UNUSED_AFTER: its marker is older. A missing
---- marker is written now, so such a version goes only after that time.
-function M.unused_long_enough(version_dir, now)
-  local stat = vim.uv.fs_stat(version_dir .. "/" .. M.LAST_USED)
-  if not stat then
-    M.mark_used(version_dir)
-    return false
-  end
-  return (now or os.time()) - stat.mtime.sec > M.REMOVE_UNUSED_AFTER
-end
-
---- Removes the versions under each of `roots`' app folders, other than `keep`, that no editor started for
---- M.REMOVE_UNUSED_AFTER, except one holding a program in `running` (its files are in use: on Windows only the open
---- ones would refuse, and the rest of the app would go) or one M.has_running_program sees. A version folder is renamed
---- aside before it is deleted, so a deletion cut short leaves no half version. Returns the versions removed and those
---- kept (in use).
-function M.remove_old_versions(roots, keep, running, now)
+--- After an install of `keep`: removes the versions older than it under `roots`' app folders (the shared one and every
+--- editor's own of before), but the newest older one holding an app, looked for across all of them. Newer versions stay:
+--- a rollback keeps them for the next upgrade. A version holding a program in `running` stays (its files are in use: on
+--- Windows only the open ones would refuse, and the rest of the app would go), and so does one M.has_running_program
+--- sees. A version folder is renamed aside before it is deleted, so a deletion cut short leaves no half version.
+--- Returns the versions removed and those kept (in use).
+function M.remove_old_versions(roots, keep, running)
   local removed, kept = {}, {}
   local busy = vim.tbl_map(M.path_key, running or {})
+  local dirs, previous = {}, nil
   for _, root in ipairs(type(roots) == "table" and roots or { roots }) do
     local app = root .. "/app"
     for _, dir in ipairs(vim.fn.glob(app .. "/.remove-*", true, true)) do
@@ -613,17 +611,27 @@ function M.remove_old_versions(roots, keep, running, now)
     end
     for _, dir in ipairs(vim.fn.glob(app .. "/*", true, true)) do
       local version = vim.fs.basename(dir)
-      if version ~= keep and M.is_version(version) and vim.fn.isdirectory(dir) == 1
-        and M.unused_long_enough(dir, now) then
-        local prefix = M.path_key(dir) .. "/"
-        local in_use = vim.iter(busy):any(function(b)
-          return b:sub(1, #prefix) == prefix
-        end)
-        local aside = app .. "/.remove-" .. version .. "-" .. random_hex()
-        if in_use or M.has_running_program(dir) or not vim.uv.fs_rename(dir, aside) then
-          kept[#kept + 1] = version
-        else
-          remove(aside)
+      if M.is_version(version) and vim.fn.isdirectory(dir) == 1 and M.compare_versions(version, keep) < 0 then
+        dirs[#dirs + 1] = dir
+        if M.has_app(dir) and (not previous or M.compare_versions(version, previous) > 0) then
+          previous = version
+        end
+      end
+    end
+  end
+  for _, dir in ipairs(dirs) do
+    local version = vim.fs.basename(dir)
+    if version ~= previous then
+      local prefix = M.path_key(dir) .. "/"
+      local in_use = vim.iter(busy):any(function(b)
+        return b:sub(1, #prefix) == prefix
+      end)
+      local aside = vim.fs.dirname(dir) .. "/.remove-" .. version .. "-" .. random_hex()
+      if in_use or M.has_running_program(dir) or not vim.uv.fs_rename(dir, aside) then
+        kept[#kept + 1] = version
+      else
+        remove(aside)
+        if not vim.tbl_contains(removed, version) then
           removed[#removed + 1] = version
         end
       end
@@ -632,8 +640,8 @@ function M.remove_old_versions(roots, keep, running, now)
   return removed, kept
 end
 
---- After an install: the versions no editor started for 30 days go (in the shared folder and this plugin's own old
---- one), unless their app is running or the running apps cannot be listed.
+--- After an install: this version and the newest older one stay; older ones go, in the shared folder and every
+--- editor's own old one, unless their app is running or the running apps cannot be listed.
 local function clean_up(roots, keep, done)
   M.running_programs(function(running)
     if not running then
@@ -641,9 +649,9 @@ local function clean_up(roots, keep, done)
       done()
       return
     end
-    local removed, kept = M.remove_old_versions({ roots.shared, roots.own }, keep, running)
+    local removed, kept = M.remove_old_versions(vim.list_extend({ roots.shared, roots.own }, M.other_roots(roots)), keep, running)
     if #removed > 0 then
-      log.info("Removed app versions not started for 30 days: %s", table.concat(removed, ", "))
+      log.info("Removed older app versions: %s", table.concat(removed, ", "))
     end
     if #kept > 0 then
       log.info("Kept app versions in use: %s; the next install tries again", table.concat(kept, ", "))
@@ -708,12 +716,9 @@ function M.download_and_unpack(roots, manifest, file, done)
   local archive = version_dir .. "/.download-" .. token .. "-" .. file.name
   local partial = target .. ".partial-" .. token
   vim.fn.mkdir(version_dir, "p")
-  -- Marked from the start, so another editor's clean-up does not take the folder while this download runs.
-  M.mark_used(version_dir)
   local function failed(msg)
-    -- A failed install leaves no marked version without an app, and no empty folder.
+    -- A failed install leaves no empty folder.
     if not M.has_app(version_dir) then
-      vim.uv.fs_unlink(version_dir .. "/" .. M.LAST_USED)
       vim.uv.fs_rmdir(version_dir)
     end
     fail(msg)
@@ -756,7 +761,6 @@ function M.download_and_unpack(roots, manifest, file, done)
         if program and file.platform ~= "win-x64" then
           vim.uv.fs_chmod(program, 493) -- 0755: an archive may not keep the executable bit
         end
-        M.mark_used(version_dir)
         if placed == "reused" then
           log.info("Contrepoint %s was installed at %s by another editor meanwhile; using it", manifest.version, tostring(program))
         else

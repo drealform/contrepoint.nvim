@@ -267,6 +267,66 @@ T.test("references in a file go to a server offering them, at the name found on 
   T.ok(ok, err)
 end)
 
+T.test("Type.Member with Roslyn's containers: generated members are found, generated files never named", function()
+  local vm = vim.uri_from_fname(T.tmp .. "/BoardViewModel.cs")
+  local usage = vim.uri_from_fname(T.tmp .. "/Usage.cs")
+  local generated = "roslyn-source-generated://1/Demo.BoardViewModel.g.cs?documentId=2"
+  local container = "in BoardViewModel (project Demo (net10.0))"
+  local function info(name, uri, line, where)
+    return { name = name, kind = 7, containerName = where or container, location = { uri = uri, range = r(line, 4, line, 9) } }
+  end
+  local asked = {}
+  local client = { name = "roslyn", id = 9007, config = {}, offset_encoding = "utf-16" }
+  local real_get, real_request = vim.lsp.get_clients, lsp.request
+  vim.lsp.get_clients = function()
+    return { client }
+  end
+  lsp.request = function(_, method, params, _, cb)
+    if method == "workspace/symbol" then
+      cb({
+        info("title", vm, 8),
+        info("Title", generated, 11),
+        info("Title", generated, 19, "in __KnownArgs (project Demo (net10.0))"),
+        info("Count", vm, 10),
+      }, true)
+    else
+      asked[#asked + 1] = params.textDocument.uri .. ":" .. params.position.line
+      cb({ { uri = usage, range = r(4, 50, 4, 55) }, { uri = generated, range = r(30, 1, 30, 6) } }, true)
+    end
+  end
+  local ok, err = pcall(function()
+    local function refs(symbol)
+      return wait_answer(function(done)
+        lsp.find_references(symbol, 10, function(sites)
+          done(sites or false)
+        end)
+      end)
+    end
+    for _, symbol in ipairs({ "BoardViewModel.Title", "Demo.BoardViewModel.Title" }) do
+      asked = {}
+      local sites = refs(symbol)
+      T.eq({ generated .. ":11" }, asked, symbol .. ": asked at the generated property, not the field or another type's")
+      T.eq({ 4 }, vim.tbl_map(function(s) return s.line end, sites or {}), symbol .. ": only the site in a real file")
+    end
+    asked = {}
+    refs("BoardViewModel.Count")
+    T.eq({ vm .. ":10" }, asked, "an ordinary property")
+    T.eq(false, refs("BoardViewModel.Nope"))
+    T.eq(false, refs("Other.Title"))
+    local function files(name)
+      return wait_answer(function(done)
+        lsp.find_declaration_files(name, function(found)
+          done(found or false)
+        end)
+      end)
+    end
+    T.eq(false, files("Title"), "declared in a generated file only")
+    T.eq(1, #files("Count"))
+  end)
+  vim.lsp.get_clients, lsp.request = real_get, real_request
+  T.ok(ok, err)
+end)
+
 T.test("a file loaded for a server: a buffer the user listed stays listed, one made for it is not", function()
   local listed = T.tmp .. "/listed_unloaded.cs"
   local fresh = T.tmp .. "/fresh_unloaded.cs"

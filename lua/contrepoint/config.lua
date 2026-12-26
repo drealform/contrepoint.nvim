@@ -11,7 +11,7 @@
 ---@field connect_timeout_ms integer How long an explicit connect waits for a started app.
 ---@field lsp_timeout_ms integer How long one language server request may take.
 ---@field log_level integer Messages at this level and above are shown with vim.notify.
----@field app_build "godot"|"wpf" The build :Contrepoint install downloads ("wpf": Windows only).
+---@field app_build "godot"|"wpf"|"terminal" The build :Contrepoint install downloads ("wpf": Windows only); "terminal": start the terminal program that comes with either app, in a split.
 ---@field keys table|false The keys the app names in its hints ({ paste, save, delete }); false: the app's OS defaults.
 ---@field root string|fun():string|nil|nil The project folder, or a function returning it (nil: Neovim's folder, see workspace.lua).
 

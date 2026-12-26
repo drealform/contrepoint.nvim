@@ -343,6 +343,21 @@ function M.segments(path)
   return out
 end
 
+--- A workspace/symbol container as segments. Roslyn words it ("in Board (project Demo (net10.0))"): the name is the
+--- last word of a segment, once the parentheses are gone.
+function M.container_segments(container)
+  local out = {}
+  for _, seg in ipairs(M.segments(container)) do
+    out[#out + 1] = seg:match("(%S+)$")
+  end
+  return out
+end
+
+--- True for a file on disk; a server also names documents of its own (Roslyn: roslyn-source-generated://...).
+local function is_file_uri(uri)
+  return type(uri) == "string" and uri:lower():match("^file:") ~= nil
+end
+
 local function ends_with(long, short)
   if #short > #long then
     return false
@@ -439,7 +454,7 @@ local function add_sites(acc, seen, locations, max_sites, exclude)
     end
     local uri = loc.uri or loc.targetUri
     local range = loc.range or loc.targetSelectionRange or loc.targetRange
-    if uri and range then
+    if is_file_uri(uri) and range then
       local fname = vim.uri_to_fname(uri)
       local key = paths.key(fname) .. ":" .. range.start.line
       if not seen[key] and not (exclude and exclude[key]) then
@@ -503,7 +518,8 @@ local function workspace_symbols(query, cb)
   end
 end
 
---- Symbols from workspace/symbol whose name and container match "Type.Member", "Ns.Type.Member" or a bare name.
+--- Symbols from workspace/symbol whose name and container match "Type.Member", "Ns.Type.Member" or a bare name,
+--- those only a source generator declares included (references can be asked at them).
 local function matching_workspace_symbols(symbol, cb)
   local wanted = M.segments(symbol)
   if #wanted == 0 then
@@ -523,7 +539,7 @@ local function matching_workspace_symbols(symbol, cb)
       if M.clean_name(info.name) == name then
         local ok = true
         if #container > 0 then
-          local have = M.segments(info.containerName or "")
+          local have = M.container_segments(info.containerName)
           ok = ends_with(have, container) or (#have > 0 and ends_with(container, have))
         end
         if ok and info.location then
@@ -618,14 +634,16 @@ function M.find_declaration_files(name, cb)
     end
     local out, seen = {}, {}
     for _, m in ipairs(matches) do
-      local fname = vim.uri_to_fname(m.info.location.uri)
-      local key = paths.key(fname)
-      if not seen[key] then
-        seen[key] = true
-        out[#out + 1] = paths.to_wire(fname)
+      if is_file_uri(m.info.location.uri) then
+        local fname = vim.uri_to_fname(m.info.location.uri)
+        local key = paths.key(fname)
+        if not seen[key] then
+          seen[key] = true
+          out[#out + 1] = paths.to_wire(fname)
+        end
       end
     end
-    cb(out)
+    cb(#out > 0 and out or nil)
   end)
 end
 

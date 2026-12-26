@@ -9,7 +9,7 @@ Requires Neovim 0.10 or later and the Contrepoint app. No other dependencies.
 **Beta.** Used daily on Windows and from WSL; on Linux and macOS it is checked by CI only. Report problems in the
 [issues](https://github.com/drealform/contrepoint.nvim/issues).
 
-> Needs Contrepoint 1.0.2 or later: earlier apps have no Neovim support.
+> Needs Contrepoint 1.0.3 or later: on Windows the plugin does not answer earlier apps.
 
 ## Install
 
@@ -47,8 +47,8 @@ Then `:Contrepoint connect` starts the app and connects. A running app is used a
 
 - The plugin: your plugin manager's update (`:Lazy update`, `vim.pack.update()`).
 - The app: run `:Contrepoint install` again. A newer release goes beside the installed one, and the next start uses it;
-  versions no editor started for 30 days are then removed, except one whose app is still running. Nothing checks for
-  updates on its own.
+  the one before it stays, and older versions are then removed (from the editors' old folders too), except one whose
+  app is still running. Nothing checks for updates on its own.
 - When the app and the plugin speak different versions of their protocol, connecting says which one to update. On
   Windows the plugin does not answer an app older than itself (it sends no pipe token): it says once to update or
   restart the app.
@@ -90,7 +90,8 @@ the app asks before it switches.
 require("contrepoint").setup({
   auto_connect = false,       -- true: also connect on startup when the app is running (never starts it)
   app_path = nil,             -- the app's executable; when nil, the newest one :Contrepoint install (or an editor) put in place
-  app_build = "godot",        -- what :Contrepoint install downloads: "godot", or "wpf" (Windows only)
+  app_build = "godot",        -- what :Contrepoint install downloads: "godot", or "wpf" (Windows only); "terminal"
+                              -- starts the terminal program that comes with the app (1.1.0 on), in a split
   start_app = true,           -- :Contrepoint connect starts the app when it is not running
   pipe_name = "ContrepointEditor",
   set_title = true,           -- keep a workspace marker in the terminal title, so the app finds this window

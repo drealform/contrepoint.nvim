@@ -113,3 +113,52 @@ T.test("with 'selection' exclusive the character under the cursor is not part of
   leave_visual()
   T.ok(ok, err)
 end)
+
+--- Runs fn with a terminal as the current window and the code window beside it.
+local function in_terminal(fn)
+  local code = vim.api.nvim_get_current_win()
+  vim.cmd("botright vnew")
+  local term, buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+  vim.api.nvim_open_term(buf, {})
+  local ok, err = pcall(fn, term, code)
+  pcall(vim.cmd, "only")
+  pcall(vim.api.nvim_buf_delete, buf, { force = true })
+  T.ok(ok, err)
+end
+
+T.test("keepFocus shows the file and moves its cursor, and the terminal stays the current window", function()
+  local show = host.handlers["editor/showDocument"]
+  local _, first = T.file("keep1.txt", "one\ntwo\nthree\n")
+  local _, second = T.file("keep2.txt", "a\nb\nc\n")
+  in_terminal(function(term, code)
+    require("contrepoint.events").last_file_win = code -- its autocommands are not set up here
+    -- A file shown nowhere opens in the code window, not over the terminal.
+    T.eq("one\ntwo\nthree\n", show({ filePath = first, keepFocus = true }).text)
+    T.eq(term, vim.api.nvim_get_current_win())
+    T.eq("terminal", vim.bo[vim.api.nvim_win_get_buf(term)].buftype)
+    T.ok(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(code)):find("keep1.txt", 1, true), "in the code window")
+    select({ filePath = first, range = range(2, 1, 2, 1), keepFocus = true })
+    T.eq(term, vim.api.nvim_get_current_win())
+    T.eq({ 3, 1 }, vim.api.nvim_win_get_cursor(code))
+    -- Without it (Arm & Locate) the code takes the keyboard.
+    show({ filePath = second })
+    T.eq(code, vim.api.nvim_get_current_win())
+  end)
+end)
+
+T.test("keepFocus with no code window splits beside the terminal, and outside a terminal changes nothing", function()
+  local show = host.handlers["editor/showDocument"]
+  local _, path = T.file("keep3.txt", "one\n")
+  in_terminal(function(term)
+    vim.cmd("only")
+    show({ filePath = path, keepFocus = true })
+    T.eq(term, vim.api.nvim_get_current_win())
+    T.eq(2, #vim.api.nvim_tabpage_list_wins(0))
+    T.eq("terminal", vim.bo[vim.api.nvim_win_get_buf(term)].buftype)
+  end)
+  local _, other = T.file("keep4.txt", "two\n")
+  vim.cmd("vnew")
+  show({ filePath = other, keepFocus = true })
+  T.ok(vim.api.nvim_buf_get_name(0):find("keep4.txt", 1, true), "the file is current")
+  vim.cmd("only")
+end)

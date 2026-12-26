@@ -88,8 +88,7 @@ end
 --- The program to start for `path`: when it lies in an installed version (<root>/app/<version>/... where <root> is the
 --- shared folder or an editor's own one, install.is_app_root), a build in this plugin's own folder of 0.1.2 and before
 --- is started from the shared folder when that holds the program, else first moved into it (kept where it is when it
---- cannot be moved, or a shared build folder without the program is in the way), and the version folder it starts
---- from is marked as used, so no editor removes it. Any other path is left alone.
+--- cannot be moved, or a shared build folder without the program is in the way). Any other path is left alone.
 function M.prepare(path)
   local install = require("contrepoint.install")
   local parts = vim.split((path:gsub("\\", "/")), "/", { plain = true })
@@ -108,23 +107,102 @@ function M.prepare(path)
         end)
         if build and build ~= version_dir .. "/" .. parts[i + 1] then
           path = build .. "/" .. rest
-          version_dir = vim.fs.dirname(build)
         end
       end
-      install.mark_used(version_dir)
       return path
     end
   end
   return path
 end
 
---- Starts the app detached; true when it was started.
+--- The terminal program that comes with the app `path`: beside it, or on macOS beside the .app; nil when it is not there.
+function M.terminal_beside(path)
+  local folder = vim.fs.dirname((path:gsub("\\", "/")))
+  local bundle = folder:match("^(.*)/[^/]+%.app/Contents/MacOS$")
+  for _, name in ipairs({ "Contrepoint.Terminal.exe", "Contrepoint.Terminal" }) do
+    local program = (bundle or folder) .. "/" .. name
+    if vim.uv.fs_stat(program) then
+      return program
+    end
+  end
+  return nil
+end
+
+local terminal_buf = nil
+
+--- Brings the terminal front end's window forward (in a split again when its window was closed); false when none runs.
+function M.show_terminal()
+  if not terminal_buf or not vim.api.nvim_buf_is_valid(terminal_buf) then
+    return false
+  end
+  local win = vim.fn.win_findbuf(terminal_buf)[1]
+  if win then
+    vim.api.nvim_set_current_win(win)
+  else
+    vim.cmd("botright vsplit")
+    vim.api.nvim_win_set_buf(0, terminal_buf)
+  end
+  vim.cmd.startinsert()
+  return true
+end
+
+--- Runs the terminal front end in a split beside the code; true when it was started.
+local function start_terminal(program)
+  local before = vim.api.nvim_get_current_win()
+  vim.cmd("botright vnew")
+  local win, buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+  local options = {
+    cwd = vim.fs.dirname(program),
+    on_exit = function()
+      if terminal_buf == buf then
+        terminal_buf = nil
+      end
+      vim.schedule(function()
+        if vim.api.nvim_buf_is_valid(buf) then
+          pcall(vim.api.nvim_buf_delete, buf, { force = true })
+        end
+      end)
+    end,
+  }
+  local ok, job
+  if vim.fn.has("nvim-0.11") == 1 then
+    options.term = true
+    ok, job = pcall(vim.fn.jobstart, { program }, options)
+  else
+    ok, job = pcall(vim.fn.termopen, { program }, options)
+  end
+  if not ok or job <= 0 then
+    log.warn("Could not start %s: %s", program, tostring(job))
+    pcall(vim.api.nvim_win_close, win, true)
+    pcall(vim.api.nvim_set_current_win, before)
+    return false
+  end
+  terminal_buf = buf
+  vim.bo[buf].buflisted = false
+  pcall(vim.api.nvim_buf_set_name, buf, "Contrepoint")
+  vim.wo[win].number = false
+  vim.wo[win].relativenumber = false
+  vim.wo[win].signcolumn = "no"
+  vim.cmd.startinsert()
+  log.info("Started %s in a split", program)
+  return true
+end
+
+--- Starts the app detached, or with app_build "terminal" its terminal program in a split; true when it was started.
 function M.start(path)
   if not path or vim.fn.executable(path) ~= 1 and vim.uv.fs_stat(path) == nil then
     log.warn("The app was not found at %s", tostring(path))
     return false
   end
   path = M.prepare(path)
+  if config.options.app_build == "terminal" then
+    local program = vim.fs.basename(path):match("^Contrepoint%.Terminal") and path or M.terminal_beside(path)
+    if not program then
+      log.warn("No Contrepoint.Terminal beside %s: it comes with the app from 1.1.0 on (:Contrepoint install)", path)
+      return false
+    end
+    return start_terminal(program)
+  end
   local handle, pid_or_err
   handle, pid_or_err = vim.uv.spawn(path, {
     args = {},

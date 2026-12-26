@@ -68,6 +68,47 @@ T.test("the diff view refuses a path with a control character", function()
   T.ok(tostring(err):find("not a file path", 1, true) ~= nil, tostring(err))
 end)
 
+local function floats()
+  local out = {}
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_get_config(win).relative ~= "" then
+      out[#out + 1] = win
+    end
+  end
+  return out
+end
+
+T.test("a message during a selection stands whole in one window, which goes when the selection ends", function()
+  local real_builtin = notice.builtin
+  notice.builtin = function()
+    return true
+  end
+  T.file("float.txt", "one two three\n")
+  local code_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_cursor(0, { 1, 4 })
+  vim.cmd("normal! v")
+  vim.api.nvim_win_set_cursor(0, { 1, 6 })
+  ui.show_message("Contrepoint: the first message", true)
+  local long = "Contrepoint: 2 places match. Selected line 3; also fits line 6. DELETE 'Save'. "
+    .. "Press Delete to remove the highlighted code, then save. Do not paste."
+  ui.show_message(long, true)
+  vim.wait(50)
+  local wins = floats()
+  T.eq(1, #wins)
+  T.eq(long, vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(wins[1]), 0, -1, false)[1])
+  T.ok(vim.api.nvim_win_text_height(wins[1], {}).all <= vim.api.nvim_win_get_height(wins[1]), "every line of it shows")
+  T.eq("v", vim.fn.mode())
+  T.eq(code_win, vim.api.nvim_get_current_win())
+  vim.cmd("normal! V") -- another kind of selection keeps it
+  vim.wait(50)
+  T.eq(1, #floats())
+  vim.cmd("normal! \27")
+  T.wait(function()
+    return #floats() == 0
+  end, 1000, "closed with the selection")
+  notice.builtin = real_builtin
+end)
+
 T.test("an app message keeps a Visual selection", function()
   T.file("sel.txt", "one two three\n")
   vim.api.nvim_win_set_cursor(0, { 1, 4 })

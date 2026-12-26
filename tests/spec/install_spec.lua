@@ -18,11 +18,11 @@ local function touch(path)
   io.open(path, "w"):close()
 end
 
---- Gives the version folder a last-used marker `days` old.
-local function used(version_dir, days)
-  touch(version_dir .. "/" .. install.LAST_USED)
-  local t = os.time() - days * 24 * 60 * 60
-  vim.uv.fs_utime(version_dir .. "/" .. install.LAST_USED, t, t)
+--- The files and folders directly in `dir`, by name, sorted.
+local function names(dir)
+  local list = vim.tbl_map(vim.fs.basename, vim.fn.glob(dir .. "/*", true, true))
+  table.sort(list)
+  return list
 end
 
 --- Runs `fn` with the Windows user's %LOCALAPPDATA% known as `lad` (Windows: the environment; WSL: the path
@@ -165,7 +165,6 @@ T.test("launcher: a release ranks above its pre-release, and a folder that is no
   T.ok(c[1]:find("/1.0.1/", 1, true), c[1])
   T.ok(c[2]:find("/1.0.1-rc.1/", 1, true), c[2])
 
-  used(root .. "/1.0.3.bak", 31)
   local removed = install.remove_old_versions(vim.fs.dirname(root), "9.9.9", {})
   T.ok(not vim.tbl_contains(removed, "1.0.3.bak"), vim.inspect(removed))
   T.ok(vim.uv.fs_stat(root .. "/1.0.3.bak"), "a folder that is not a version is left alone")
@@ -225,7 +224,40 @@ T.test("install: the app goes to the folder every editor shares; the plugin's ow
   end
 end)
 
-T.test("launcher: starting a build from the plugin's own old folder moves it into the shared one and marks it used", function()
+T.test("launcher: the terminal program is found beside the app, on macOS beside the .app", function()
+  local root = vim.fs.normalize(vim.fn.tempname())
+  touch(root .. "/win/Contrepoint.Godot.exe")
+  T.eq(nil, launcher.terminal_beside(root .. "/win/Contrepoint.Godot.exe"))
+  touch(root .. "/win/Contrepoint.Terminal.exe")
+  T.eq(root .. "/win/Contrepoint.Terminal.exe", launcher.terminal_beside(root .. "/win/Contrepoint.Godot.exe"))
+  touch(root .. "/mac/Contrepoint.app/Contents/MacOS/Contrepoint")
+  touch(root .. "/mac/Contrepoint.Terminal")
+  T.eq(root .. "/mac/Contrepoint.Terminal", launcher.terminal_beside(root .. "/mac/Contrepoint.app/Contents/MacOS/Contrepoint"))
+end)
+
+T.test("launcher: app_build terminal runs the program in a split, shows it again, and leaves no window behind", function()
+  config.setup({ app_build = "terminal" })
+  -- Any program that waits for input stands in for the terminal: this Neovim itself.
+  local code = vim.api.nvim_get_current_win()
+  local beside = launcher.terminal_beside
+  launcher.terminal_beside = function() return vim.v.progpath end
+  local started = launcher.start(vim.v.progpath)
+  launcher.terminal_beside = beside
+  T.ok(started)
+  local win = vim.api.nvim_get_current_win()
+  local buf = vim.api.nvim_win_get_buf(win)
+  T.ok(win ~= code)
+  T.eq("terminal", vim.bo[buf].buftype)
+  vim.api.nvim_win_close(win, true)
+  T.ok(launcher.show_terminal())
+  T.eq(buf, vim.api.nvim_win_get_buf(0))
+  vim.fn.jobstop(vim.bo[buf].channel)
+  T.ok(vim.wait(5000, function() return not vim.api.nvim_buf_is_valid(buf) end))
+  T.eq(false, launcher.show_terminal())
+  config.setup({})
+end)
+
+T.test("launcher: starting a build from the plugin's own old folder moves it into the shared one", function()
   if not config.is_windows() then
     print("skip   adopting an old install: native Windows paths")
     return
@@ -237,15 +269,14 @@ T.test("launcher: starting a build from the plugin's own old folder moves it int
     local moved = launcher.prepare(own)
     T.eq(lad .. "/Contrepoint/app/1.0.2/app-godot-win-x64/Contrepoint/Contrepoint.Godot.exe", moved)
     T.ok(vim.uv.fs_stat(moved), "the program is in the shared folder")
-    T.ok(vim.uv.fs_stat(lad .. "/Contrepoint/app/1.0.2/" .. install.LAST_USED), "marked as used")
+    T.eq({ "app-godot-win-x64" }, names(lad .. "/Contrepoint/app/1.0.2"), "no marker is written")
     T.eq(nil, vim.uv.fs_stat(lad .. "/Contrepoint/Neovim/app/1.0.2"), "the emptied old version folder is gone")
     T.eq(moved, launcher.prepare(moved))
 
-    -- Another editor's old download is started where it is, and marked.
+    -- Another editor's old download is started where it is.
     local vs = lad .. "/Contrepoint/VisualStudio/app/1.0.1/app-wpf-win-x64/Contrepoint.Wpf.exe"
     touch(vs)
     T.eq(vs, launcher.prepare(vs))
-    T.ok(vim.uv.fs_stat(lad .. "/Contrepoint/VisualStudio/app/1.0.1/" .. install.LAST_USED))
 
     -- A build whose app runs (a running copy of PING.EXE) is started where it is, and moved once it has stopped.
     local busy = lad .. "/Contrepoint/Neovim/app/1.0.3/app-godot-win-x64/Contrepoint.Godot.exe"
@@ -260,21 +291,19 @@ T.test("launcher: starting a build from the plugin's own old folder moves it int
     T.ok(ok, kept)
     T.ok(running, "the running copy is seen")
     T.eq(busy, kept)
-    T.ok(vim.uv.fs_stat(lad .. "/Contrepoint/Neovim/app/1.0.3/" .. install.LAST_USED))
     T.eq(lad .. "/Contrepoint/app/1.0.3/app-godot-win-x64/Contrepoint.Godot.exe", launcher.prepare(busy))
 
-    -- A program of the user's own, outside the editors' app folders, is left alone and not marked.
+    -- A program of the user's own, outside the editors' app folders, is left alone.
     T.eq(lad .. "/mine/Contrepoint.Godot.exe", launcher.prepare(lad .. "/mine/Contrepoint.Godot.exe"))
     local mine = lad .. "/mine/builds/app/1.0.0/b/Contrepoint.Godot.exe"
     touch(mine)
     T.eq(mine, launcher.prepare(mine))
-    T.eq(nil, vim.uv.fs_stat(lad .. "/mine/builds/app/1.0.0/" .. install.LAST_USED))
 
-    -- A Contrepoint folder elsewhere is not an editor's: left alone and not marked.
+    -- A Contrepoint folder elsewhere is not an editor's: left alone.
     local other = lad .. "/elsewhere/Contrepoint/Neovim/app/1.0.2/app-godot-win-x64/Contrepoint.Godot.exe"
     touch(other)
     T.eq(other, launcher.prepare(other))
-    T.eq(nil, vim.uv.fs_stat(lad .. "/elsewhere/Contrepoint/Neovim/app/1.0.2/" .. install.LAST_USED))
+    T.ok(vim.uv.fs_stat(other))
   end)
 end)
 
@@ -285,14 +314,12 @@ T.test("launcher: an old build goes to the shared folder only when the shared on
   end
   local lad = T.tmp .. "/adopt-partial"
   with_local_app_data(lad, function()
-    -- The shared build folder is there without its program: the old copy is started where it is, and marked.
+    -- The shared build folder is there without its program: the old copy is started where it is.
     local own = lad .. "/Contrepoint/Neovim/app/1.0.4/app-godot-win-x64/Contrepoint.Godot.exe"
     touch(own)
     touch(lad .. "/Contrepoint/app/1.0.4/app-godot-win-x64/readme.txt")
     T.eq(own, launcher.prepare(own))
     T.ok(vim.uv.fs_stat(own), "the old copy stays")
-    T.ok(vim.uv.fs_stat(lad .. "/Contrepoint/Neovim/app/1.0.4/" .. install.LAST_USED), "the old version is marked")
-    T.eq(nil, vim.uv.fs_stat(lad .. "/Contrepoint/app/1.0.4/" .. install.LAST_USED), "the shared one is not")
 
     -- The shared build holds the program: it is started from there.
     local own5 = lad .. "/Contrepoint/Neovim/app/1.0.5/app-godot-win-x64/Contrepoint.Godot.exe"
@@ -300,7 +327,6 @@ T.test("launcher: an old build goes to the shared folder only when the shared on
     touch(own5)
     touch(shared5)
     T.eq(shared5, launcher.prepare(own5))
-    T.ok(vim.uv.fs_stat(lad .. "/Contrepoint/app/1.0.5/" .. install.LAST_USED), "the shared version is marked")
 
     -- install: adopt answers the same way.
     local holds = function(folder)
@@ -335,7 +361,8 @@ end)
 local python = vim.fn.executable("python") == 1 and "python" or (vim.fn.executable("python3") == 1 and "python3" or nil)
 
 --- Serves a fake release of 9.8.7 with one Godot build (its manifest SHA-256 replaced by `sha` when given), runs the
---- install into `lad`, and returns the program installed (nil when it failed) and the archive's name.
+--- install into `lad` (with %APPDATA% at `lad`/Roaming: the clean-up must never reach the user's VS Code storage), and
+--- returns the program installed (nil when it failed) and the archive's name.
 local function install_from_fake_release(name, lad, sha)
   local base = T.tmp .. "/" .. name
   local site = base .. "/site"
@@ -360,9 +387,17 @@ local function install_from_fake_release(name, lad, sha)
   local port = 18000 + (vim.uv.os_getpid() % 1000)
   local server = vim.system({ python, "-m", "http.server", tostring(port), "--bind", "127.0.0.1", "--directory", site })
   vim.wait(1500)
-  local old_env, old_lad = vim.env.WB_RELEASE_BASE_URL, vim.env.LOCALAPPDATA
+  local old_env, old_lad, old_appdata = vim.env.WB_RELEASE_BASE_URL, vim.env.LOCALAPPDATA, vim.env.APPDATA
   vim.env.WB_RELEASE_BASE_URL = "http://127.0.0.1:" .. port .. "/releases/download"
   vim.env.LOCALAPPDATA = lad
+  vim.env.APPDATA = lad .. "/Roaming"
+  -- The cleanup after an install also reaches the other editors' folders, which other_roots finds from the user's own
+  -- (%APPDATA%, the home folder on Linux and macOS): the test keeps them inside its own folder on every system. (An
+  -- earlier run with only %LOCALAPPDATA% redirected emptied the real VS Code storage's app folder.)
+  local real_other_roots = install.other_roots
+  install.other_roots = function(roots)
+    return { roots.shared .. "/VisualStudio", lad .. "/Roaming/Code/User/globalStorage/drealform.contrepoint" }
+  end
   config.setup({ app_build = "godot" })
   local program
   install.run({ yes = true, done = function(p)
@@ -383,7 +418,8 @@ local function install_from_fake_release(name, lad, sha)
     return false
   end, 100)
   server:kill(15)
-  vim.env.WB_RELEASE_BASE_URL, vim.env.LOCALAPPDATA = old_env, old_lad
+  vim.env.WB_RELEASE_BASE_URL, vim.env.LOCALAPPDATA, vim.env.APPDATA = old_env, old_lad, old_appdata
+  install.other_roots = real_other_roots
   config.setup({})
   return program, zip_name
 end
@@ -402,15 +438,18 @@ T.test("install: downloads, checks and unpacks the release's build, then the lau
   end
   local lad = T.tmp .. "/lad3"
   touch(lad .. "/Contrepoint/Neovim/app/9.0.0/app-godot-win-x64/Contrepoint.Godot.exe")
-  used(lad .. "/Contrepoint/Neovim/app/9.0.0", 31)
+  touch(lad .. "/Contrepoint/VisualStudio/app/9.0.5/app-wpf-win-x64/Contrepoint.Wpf.exe")
+  local code = lad .. "/Roaming/Code/User/globalStorage/drealform.contrepoint/app"
+  touch(code .. "/9.0.7/app-godot-win-x64/Contrepoint.Godot.exe")
   touch(lad .. "/Contrepoint/app/9.1.0/app-godot-win-x64/Contrepoint.Godot.exe")
   local program = install_from_fake_release("rel-ok", lad)
   T.ok(program and program:find("Contrepoint/app/9.8.7/app-godot-win-x64/", 1, true), tostring(program))
   T.eq(program, launcher.candidates(lad)[1])
-  T.eq({ "app-godot-win-x64", install.LAST_USED }, vim.tbl_map(vim.fs.basename, vim.fn.glob(lad .. "/Contrepoint/app/9.8.7/*", false, true)),
-    "the download and the unpack are removed; the version is marked")
-  T.eq(nil, vim.uv.fs_stat(lad .. "/Contrepoint/Neovim/app/9.0.0"), "an older version unused for 30 days is removed")
-  T.ok(vim.uv.fs_stat(lad .. "/Contrepoint/app/9.1.0/" .. install.LAST_USED), "one without a marker is marked and kept")
+  T.eq({ "app-godot-win-x64" }, names(lad .. "/Contrepoint/app/9.8.7"), "the download and the unpack are removed; no marker is written")
+  T.eq(nil, vim.uv.fs_stat(lad .. "/Contrepoint/Neovim/app/9.0.0"), "an older version is removed")
+  T.eq(nil, vim.uv.fs_stat(lad .. "/Contrepoint/VisualStudio/app/9.0.5"), "another editor's too")
+  T.eq(nil, vim.uv.fs_stat(code .. "/9.0.7"), "and the VS Code extension's")
+  T.ok(vim.uv.fs_stat(lad .. "/Contrepoint/app/9.1.0"), "the newest older one is kept")
 end)
 
 T.test("install: a file that does not match its SHA-256 is deleted and nothing is installed", function()
@@ -428,31 +467,75 @@ T.test("install: a file that does not match its SHA-256 is deleted and nothing i
   T.eq(0, #launcher.candidates(lad))
 end)
 
-T.test("install: versions unused for 30 days go after an install, but not the one whose app is running", function()
-  local root = T.tmp .. "/clean"
-  local own = T.tmp .. "/clean-own"
-  for _, v in ipairs({ "1.0.0", "1.0.1", "2.0.0", "3.0.0" }) do
-    touch(root .. "/app/" .. v .. "/app-godot-win-x64/Contrepoint.Godot.exe")
-    used(root .. "/app/" .. v, 31)
+T.test("install: after an install this version and the newest older one stay, across the shared and every old folder", function()
+  local shared = T.tmp .. "/clean"
+  local own, vs, code = shared .. "/Neovim", shared .. "/VisualStudio", T.tmp .. "/clean-code"
+  local function with_app(root, version)
+    touch(root .. "/app/" .. version .. "/app-godot-win-x64/Contrepoint.Godot.exe")
   end
-  touch(root .. "/app/1.0.2/app-godot-win-x64/Contrepoint.Godot.exe")
-  used(root .. "/app/1.0.2", 29)
-  touch(own .. "/app/0.9.0/app-godot-win-x64/Contrepoint.Godot.exe") -- no marker yet
-  touch(root .. "/app/.remove-0.8.0-0a1b/x.txt") -- an unfinished removal
+  with_app(vs, "1.0.1")
+  with_app(code, "1.0.1")
+  with_app(own, "1.0.2")
+  with_app(code, "1.0.3")
+  with_app(shared, "1.0.4")
+  with_app(shared, "2.0.0") -- newer: kept for the next upgrade
+  with_app(shared, "1.0.0.bak") -- not a version: left alone
+  touch(shared .. "/app/.remove-0.8.0-0a1b/x.txt") -- an unfinished removal
+  local removed, kept = install.remove_old_versions({ shared, own, vs, code }, "1.0.4", {})
+  table.sort(removed)
+  T.eq({ "1.0.1", "1.0.2" }, removed)
+  T.eq({}, kept)
+  T.eq({ "1.0.0.bak", "1.0.4", "2.0.0" }, names(shared .. "/app"))
+  T.eq({ "1.0.3" }, names(code .. "/app"))
+  T.eq({}, names(own .. "/app"))
+  T.eq({}, names(vs .. "/app"))
+  T.eq({ "app-godot-win-x64" }, names(code .. "/app/1.0.3"), "no marker is written")
+  T.eq(nil, vim.uv.fs_stat(shared .. "/app/.remove-0.8.0-0a1b"), "an unfinished removal is finished")
+end)
+
+T.test("install: versions compare as numbers, and an older folder without an app is not the one kept", function()
+  local root = T.tmp .. "/clean-numbers"
+  for _, v in ipairs({ "1.0.2", "1.0.9", "1.0.10" }) do
+    touch(root .. "/app/" .. v .. "/app-godot-win-x64/Contrepoint.Godot.exe")
+  end
+  vim.fn.mkdir(root .. "/app/1.0.10-rc.1", "p") -- left empty by a failed download
+  local removed = install.remove_old_versions({ root }, "1.0.10", {})
+  table.sort(removed)
+  T.eq({ "1.0.10-rc.1", "1.0.2" }, removed)
+  T.eq({ "1.0.10", "1.0.9" }, names(root .. "/app"))
+end)
+
+T.test("install: a version whose app is running stays, as Windows lists it", function()
+  local root = T.tmp .. "/clean-running"
+  for _, v in ipairs({ "1.0.1", "1.0.2", "1.0.3" }) do
+    touch(root .. "/app/" .. v .. "/app-godot-win-x64/Contrepoint.Godot.exe")
+  end
   -- as Windows lists it: backslashes, another case
-  local running = { ((root .. "/APP/1.0.1/app-godot-win-x64/Contrepoint.Godot.exe"):gsub("/", "\\")) }
-  local removed, kept = install.remove_old_versions({ root, own }, "2.0.0", running)
-  table.sort(removed)
-  T.eq({ "1.0.0", "3.0.0" }, removed)
-  T.eq({ "1.0.1" }, kept)
-  T.ok(vim.uv.fs_stat(root .. "/app/2.0.0"), "the current version stays, however old its marker")
-  T.ok(vim.uv.fs_stat(root .. "/app/1.0.1"), "the running version stays")
-  T.ok(vim.uv.fs_stat(root .. "/app/1.0.2"), "a version used 29 days ago stays")
-  T.ok(vim.uv.fs_stat(own .. "/app/0.9.0/" .. install.LAST_USED), "a version without a marker gets one and stays")
-  T.eq(nil, vim.uv.fs_stat(root .. "/app/.remove-0.8.0-0a1b"), "an unfinished removal is finished")
-  removed = install.remove_old_versions({ root, own }, "2.0.0", {}, os.time() + 31 * 24 * 60 * 60)
-  table.sort(removed)
-  T.eq({ "0.9.0", "1.0.1", "1.0.2" }, removed)
+  local running = { ((root .. "/APP/1.0.2/app-godot-win-x64/Contrepoint.Godot.exe"):gsub("/", "\\")) }
+  local removed, kept = install.remove_old_versions({ root }, "1.0.4", running)
+  T.eq({ "1.0.1" }, removed)
+  T.eq({ "1.0.2" }, kept)
+  T.eq({ "1.0.2", "1.0.3" }, names(root .. "/app"))
+end)
+
+T.test("install: the other editors' old folders are Visual Studio's and the VS Code extension's storage", function()
+  if config.is_windows() then
+    local old = vim.env.APPDATA
+    vim.env.APPDATA = "C:\\Users\\u\\AppData\\Roaming"
+    T.eq({ "C:/L/Contrepoint/VisualStudio", "C:/Users/u/AppData/Roaming/Code/User/globalStorage/drealform.contrepoint" },
+      install.other_roots({ shared = "C:/L/Contrepoint" }))
+    vim.env.APPDATA = old
+  elseif config.is_wsl() then
+    T.eq({ "/mnt/c/Users/u/AppData/Local/Contrepoint/VisualStudio", "/mnt/c/Users/u/AppData/Roaming/Code/User/globalStorage/drealform.contrepoint" },
+      install.other_roots({ shared = "/mnt/c/Users/u/AppData/Local/Contrepoint" }))
+  elseif config.is_mac() then
+    T.eq({ vim.uv.os_homedir() .. "/Library/Application Support/Code/User/globalStorage/drealform.contrepoint" }, install.other_roots({ shared = "/s" }))
+  else
+    local old = vim.env.XDG_CONFIG_HOME
+    vim.env.XDG_CONFIG_HOME = "/config"
+    T.eq({ "/config/Code/User/globalStorage/drealform.contrepoint" }, install.other_roots({ shared = "/s" }))
+    vim.env.XDG_CONFIG_HOME = old
+  end
 end)
 
 T.test("install: a running app is listed from Windows with its program", function()
@@ -462,7 +545,7 @@ T.test("install: a running app is listed from Windows with its program", functio
   end
   local dir = T.tmp .. "/run/app/1.0.0/app-godot-win-x64"
   vim.fn.mkdir(dir, "p")
-  used(T.tmp .. "/run/app/1.0.0", 31)
+  touch(T.tmp .. "/run/app/1.5.0/app-godot-win-x64/Contrepoint.Godot.exe") -- the older version kept
   local program = dir .. "/Contrepoint.Godot.exe"
   vim.uv.fs_copyfile((vim.env.SystemRoot or "C:/Windows") .. "/System32/PING.EXE", program)
   local proc = vim.system({ program, "-n", "15", "127.0.0.1" })

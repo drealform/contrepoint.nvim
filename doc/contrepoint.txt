@@ -83,9 +83,10 @@ project as it is.
                           ~/.local/share ($XDG_DATA_HOME) or, on macOS,
                           ~/Library/Application Support. Needs curl and tar.
                           Run it again to update: a newer release goes
-                          beside the old one, which is removed after an
-                          install once no editor started it for 30 days
-                          and its app is not running. When the app and
+                          beside the old one, which stays; versions older
+                          than that one are removed after the install
+                          (from the editors' old folders too) unless their
+                          app is running. When the app and
                           the plugin speak different protocol versions,
                           connecting says which one to update.
 :Contrepoint disconnect   End the session. Nothing reconnects until the next
@@ -120,6 +121,9 @@ app_path              (default nil) The app's executable. When nil, the
                       extension downloaded. Nothing downloads on its own.
 app_build             (default "godot") What |:Contrepoint| install
                       downloads: "godot", or "wpf" (Windows only).
+                      "terminal" downloads the "godot" build and starts the
+                      terminal program that comes with the app (from 1.1.0
+                      on) in a split; |:Contrepoint| connect shows it again.
 start_app             (default true) |:Contrepoint| connect starts the app
                       when it is not running.
 pipe_name             (default "ContrepointEditor") The app's editor pipe.

@@ -5,7 +5,7 @@ local state = require("contrepoint.state")
 
 local M = {}
 
-M.version = "0.1.3"
+M.version = "0.1.4"
 
 local reconnect_timer = nil
 local connecting = false
@@ -295,6 +295,8 @@ function M.connect(opts)
       else
         state.reason = "command"
       end
+      -- The apps raise their own window; the terminal cannot.
+      require("contrepoint.launcher").show_terminal()
     end
     if opts.on_ready then
       if state.hello_done then

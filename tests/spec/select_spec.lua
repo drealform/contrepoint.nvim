@@ -146,6 +146,43 @@ T.test("keepFocus shows the file and moves its cursor, and the terminal stays th
   end)
 end)
 
+T.test("editor/showApp gives the app's terminal the keyboard, and does nothing when the app runs elsewhere", function()
+  local launcher = require("contrepoint.launcher")
+  local real, shown = launcher.show_terminal, 0
+  launcher.show_terminal = function()
+    shown = shown + 1
+    return true
+  end
+  local ok, err = pcall(host.notifications["editor/showApp"], {})
+  launcher.show_terminal = real
+  T.ok(ok, err)
+  T.eq(1, shown)
+  local win = vim.api.nvim_get_current_win()
+  host.notifications["editor/showApp"]({}) -- no terminal was started here
+  T.eq(win, vim.api.nvim_get_current_win())
+end)
+
+T.test("focus shows the app's terminal too: the app in it cannot come forward itself", function()
+  local launcher, state = require("contrepoint.launcher"), require("contrepoint.state")
+  local real = { launcher.show_terminal, state.connected, state.notify, state.hello_done }
+  local seen = {}
+  launcher.show_terminal = function()
+    seen[#seen + 1] = "terminal"
+    return true
+  end
+  state.connected = function()
+    return true
+  end
+  state.notify = function(method)
+    seen[#seen + 1] = method
+  end
+  state.hello_done = true
+  local ok, err = pcall(require("contrepoint").focus_app)
+  launcher.show_terminal, state.connected, state.notify, state.hello_done = real[1], real[2], real[3], real[4]
+  T.ok(ok, err)
+  T.eq({ "window/focusBrain", "terminal" }, seen)
+end)
+
 T.test("keepFocus with no code window splits beside the terminal, and outside a terminal changes nothing", function()
   local show = host.handlers["editor/showDocument"]
   local _, path = T.file("keep3.txt", "one\n")

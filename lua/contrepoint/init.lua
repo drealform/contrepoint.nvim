@@ -5,7 +5,7 @@ local state = require("contrepoint.state")
 
 local M = {}
 
-M.version = "0.1.4"
+M.version = "0.1.5"
 
 local reconnect_timer = nil
 local connecting = false
@@ -447,13 +447,16 @@ end
 
 --- Asks the app to come forward (connecting first when needed).
 function M.focus_app()
-  if state.connected() and state.hello_done then
+  local function focus()
     state.notify("window/focusBrain")
+    -- The apps raise their own window; the terminal cannot.
+    require("contrepoint.launcher").show_terminal()
+  end
+  if state.connected() and state.hello_done then
+    focus()
     return
   end
-  M.connect({ reason = "command", on_ready = function()
-    state.notify("window/focusBrain")
-  end })
+  M.connect({ reason = "command", on_ready = focus })
 end
 
 --- A one-line summary of the session.

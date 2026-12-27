@@ -14,7 +14,7 @@ local log = require("contrepoint.log")
 
 local M = {}
 
-M.PLUGIN_VERSION = "0.1.4"
+M.PLUGIN_VERSION = "0.1.5"
 M.PROTOCOL_VERSION = 1
 
 -- VS Code's language ids where Neovim's filetype differs.
@@ -761,6 +761,10 @@ M.notifications = {
   ["editor/detached"] = function()
     highlight.clear()
     events.set_watched({})
+  end,
+  -- The user saved the armed change: the terminal front end cannot come forward itself, the apps can.
+  ["editor/showApp"] = function()
+    require("contrepoint.launcher").show_terminal()
   end,
 }
 

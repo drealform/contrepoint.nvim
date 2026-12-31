@@ -69,7 +69,7 @@ T.test("shutdown closes the connection without scheduling a reconnect", function
     cp.connect({ reason = "startup", quiet = true })
     T.wait(function()
       return state.connected()
-    end, 2000, "connected")
+    end, nil, "connected")
     T.eq(1, counts.connects)
     cp.shutdown()
     T.ok(not state.connected(), "closed")
@@ -86,11 +86,11 @@ T.test("a connection lost while auto-connecting is retried (the reconnect still 
     cp.connect({ reason = "startup", quiet = true })
     T.wait(function()
       return state.connected()
-    end, 2000, "connected")
+    end, nil, "connected")
     state.conn:close("the app went away")
     T.wait(function()
       return counts.connects >= 2 and state.connected()
-    end, 2000, "reconnected")
+    end, nil, "reconnected")
   end)
 end)
 
@@ -115,7 +115,7 @@ T.test("the started app is connected to once it comes up", function()
     counts.pipe_up = true
     T.wait(function()
       return state.connected()
-    end, 2000, "connected by a retry")
+    end, nil, "connected by a retry")
     T.eq(1, counts.connects)
   end)
 end)
@@ -131,7 +131,7 @@ T.test("a Windows pipe with a token is connected only once the app's hello carri
     cp.connect({ reason = "startup", quiet = true })
     T.wait(function()
       return counts.stream ~= nil and counts.stream.reader ~= nil
-    end, 2000, "connected to the pipe")
+    end, nil, "connected to the pipe")
     -- No hello yet: not the session's, and no other attempt meanwhile (the reconnect timer runs every 20 ms).
     vim.wait(200)
     T.ok(not state.connected(), "not adopted before the hello")
@@ -142,14 +142,14 @@ T.test("a Windows pipe with a token is connected only once the app's hello carri
     first.reader(nil, hello(string.rep("b", 64)))
     T.wait(function()
       return first.closed and counts.connects >= 2 and counts.stream ~= first and counts.stream.reader ~= nil
-    end, 2000, "closed and retried")
+    end, nil, "closed and retried")
     T.ok(not state.connected())
 
     -- The app's own hello: the session's.
     counts.stream.reader(nil, hello(token))
     T.wait(function()
       return state.connected()
-    end, 2000, "adopted after the hello")
+    end, nil, "adopted after the hello")
   end)
 end)
 
@@ -165,7 +165,7 @@ T.test("disconnect or shutdown closes a Windows pipe connection still waiting fo
       cp.connect({ reason = "startup", quiet = true })
       T.wait(function()
         return counts.stream ~= nil and counts.stream.reader ~= nil
-      end, 2000, "connected to the pipe")
+      end, nil, "connected to the pipe")
       local waiting = counts.stream
       cp[stop]()
       T.ok(waiting.closed, stop .. " closes the connection waiting for the hello")
@@ -174,7 +174,7 @@ T.test("disconnect or shutdown closes a Windows pipe connection still waiting fo
       cp.connect({ reason = "startup", quiet = true })
       T.wait(function()
         return counts.connects == 2 and counts.stream ~= waiting and counts.stream.reader ~= nil
-      end, 2000, "a new attempt after " .. stop)
+      end, nil, "a new attempt after " .. stop)
       waiting.reader(nil, hello(token))
       vim.wait(50)
       T.ok(not state.connected(), "the old connection is not adopted")
@@ -182,7 +182,7 @@ T.test("disconnect or shutdown closes a Windows pipe connection still waiting fo
       counts.stream.reader(nil, hello(token))
       T.wait(function()
         return state.connected()
-      end, 2000, "the new connection is adopted after its hello")
+      end, nil, "the new connection is adopted after its hello")
     end)
   end
 end)
@@ -216,17 +216,17 @@ T.test("disconnect, a project change and shutdown tell the app the editor leaves
       cp.connect({ reason = "startup", quiet = true })
       T.wait(function()
         return state.connected() and counts.stream.reader ~= nil
-      end, 2000, "connected")
+      end, nil, "connected")
       counts.stream.reader(nil, HELLO)
       T.wait(function()
         return state.hello_done
-      end, 2000, "hello answered")
+      end, nil, "hello answered")
       local stream = counts.stream
       case[2](cp)
       T.ok(not state.connected(), case[1] .. ": the session is no longer the app's")
       T.wait(function()
         return stream.closed
-      end, 2000, case[1] .. ": closed once the notice is written")
+      end, nil, case[1] .. ": closed once the notice is written")
       T.eq({ case[1] }, leavings(stream), case[1])
     end)
   end
@@ -237,11 +237,11 @@ T.test("disconnect, a project change and shutdown tell the app the editor leaves
     cp.connect({ reason = "startup", quiet = true })
     T.wait(function()
       return state.connected() and counts.stream.reader ~= nil
-    end, 2000, "connected")
+    end, nil, "connected")
     counts.stream.reader(nil, HELLO)
     T.wait(function()
       return state.hello_done
-    end, 2000, "hello answered")
+    end, nil, "hello answered")
     local stream = counts.stream
     state.conn:close("the app went away")
     T.ok(stream.closed)
@@ -254,7 +254,7 @@ T.test("disconnect, a project change and shutdown tell the app the editor leaves
     cp.connect({ reason = "startup", quiet = true })
     T.wait(function()
       return state.connected() and counts.stream.reader ~= nil
-    end, 2000, "connected")
+    end, nil, "connected")
     local stream = counts.stream
     cp.disconnect()
     T.ok(stream.closed)
@@ -269,11 +269,11 @@ T.test("a disconnect or a lost connection forgets the app, the queued on-ready c
       cp.connect({ reason = "startup", quiet = true })
       T.wait(function()
         return state.connected() and counts.stream.reader ~= nil
-      end, 2000, "connected")
+      end, nil, "connected")
       counts.stream.reader(nil, HELLO)
       T.wait(function()
         return state.hello_done
-      end, 2000, "hello answered")
+      end, nil, "hello answered")
       T.ok(state.app ~= nil, "the app is known")
       local ran = false
       state.after_hello = { function() ran = true end }
@@ -297,11 +297,11 @@ T.test("a connect made while the last connection is still leaving keeps its on-r
     cp.connect({ reason = "startup", quiet = true })
     T.wait(function()
       return state.connected() and counts.stream.reader ~= nil
-    end, 2000, "connected")
+    end, nil, "connected")
     counts.stream.reader(nil, HELLO)
     T.wait(function()
       return state.hello_done
-    end, 2000, "hello answered")
+    end, nil, "hello answered")
     local stream = counts.stream
     cp.disconnect()
     T.ok(not stream.closed and state.conn ~= nil and state.conn.leaving, "still leaving")
@@ -311,7 +311,7 @@ T.test("a connect made while the last connection is still leaving keeps its on-r
     cp.connect({ reason = "command", quiet = true, on_ready = ready })
     T.wait(function()
       return stream.closed and state.conn == nil
-    end, 2000, "the leaving connection closed")
+    end, nil, "the leaving connection closed")
     T.eq({ ready }, state.after_hello)
     T.eq("command", state.reason)
   end)
@@ -326,11 +326,11 @@ T.test("a project change's reconnect does not run after a shutdown or a disconne
       cp.connect({ reason = "startup", quiet = true })
       T.wait(function()
         return state.connected() and counts.stream.reader ~= nil
-      end, 2000, "connected")
+      end, nil, "connected")
       counts.stream.reader(nil, HELLO)
       T.wait(function()
         return state.hello_done and state.project ~= nil
-      end, 2000, "hello answered")
+      end, nil, "hello answered")
       local elsewhere = vim.tbl_extend("force", state.project, { root = state.project.root .. "/other" })
       workspace.resolve = function()
         return elsewhere
@@ -370,7 +370,7 @@ T.test("a hello whose connection closed or was replaced before its answer settle
     host.handlers["editor/hello"]({ appVersion = "1.0.3", protocolVersion = 1, appPid = 1 }, function() end, live)
     T.wait(function()
       return state.hello_done
-    end, 1000, "the session started")
+    end, nil, "the session started")
   end)
   require("contrepoint.focus").clear_title()
   state.conn, state.hello_done, state.after_hello, state.project = saved.conn, saved.hello, saved.after, saved.project
@@ -384,7 +384,7 @@ T.test("a connect while the pipe is being dialled waits for that dial instead of
     cp.connect({ reason = "command" })
     T.wait(function()
       return state.connected()
-    end, 2000, "connected")
+    end, nil, "connected")
     vim.wait(50)
     T.eq(1, counts.connects, "one dial")
     T.eq(0, counts.started, "no app started for the second connect")
@@ -400,7 +400,7 @@ T.test("a dial started before a disconnect is not adopted; a connect made since 
     cp.connect({ reason = "startup", quiet = true })
     T.wait(function()
       return state.connected()
-    end, 2000, "connected")
+    end, nil, "connected")
     T.eq(2, counts.connects, "dialled again")
     T.ok(state.conn.stream == counts.stream, "the newer dial's connection is the session's")
   end)
@@ -417,7 +417,7 @@ T.test("connect, disconnect, connect, disconnect, connect while dialling: one di
     cp.connect({ reason = "command" })
     T.wait(function()
       return state.connected()
-    end, 2000, "connected")
+    end, nil, "connected")
     vim.wait(100)
     T.eq(2, counts.connects, "the first dial and one for the latest connect")
     T.ok(state.conn.stream == counts.stream, "the latest dial's connection is the session's")
@@ -433,11 +433,11 @@ T.test("editor/detached drops the highlight and the watched files; the connectio
     cp.connect({ reason = "startup", quiet = true })
     T.wait(function()
       return state.connected() and counts.stream.reader ~= nil
-    end, 2000, "connected")
+    end, nil, "connected")
     counts.stream.reader(nil, HELLO)
     T.wait(function()
       return state.hello_done
-    end, 2000, "hello answered")
+    end, nil, "hello answered")
     local buf, path = T.file("detached.txt", "one\ntwo\n")
     highlight.set(buf, { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 3 } }, "change")
     events.set_watched({ path })
@@ -445,7 +445,7 @@ T.test("editor/detached drops the highlight and the watched files; the connectio
     counts.stream.reader(nil, vim.json.encode({ jsonrpc = "2.0", method = "editor/detached", params = {} }) .. "\n")
     T.wait(function()
       return highlight.get() == nil
-    end, 2000, "highlight cleared")
+    end, nil, "highlight cleared")
     T.eq({}, events.watched)
     T.ok(state.connected(), "still connected")
   end)

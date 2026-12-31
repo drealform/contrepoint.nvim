@@ -86,6 +86,36 @@ function M.has_source(buf)
   return #vim.diagnostic.get(buf) > 0
 end
 
+--- Whether this Neovim can restart language servers (`:lsp restart`, Neovim 0.12+).
+function M.can_restart_servers()
+  return vim.fn.exists(":lsp") == 2
+end
+
+--- Restarts the language servers of the buffers that show errors: a server can miss a file just created and report
+--- errors that are not there. True when a restart began.
+function M.restart_servers()
+  if not M.can_restart_servers() then
+    return false
+  end
+  local names = {}
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if
+      vim.api.nvim_buf_is_loaded(buf)
+      and paths.is_file_buffer(buf)
+      and #vim.diagnostic.get(buf, { severity = vim.diagnostic.severity.ERROR }) > 0
+    then
+      for _, client in ipairs(get_clients({ bufnr = buf })) do
+        names[client.name] = true
+      end
+    end
+  end
+  local restarted = false
+  for name in pairs(names) do
+    restarted = pcall(vim.cmd, "lsp restart " .. vim.fn.escape(name, " \\")) or restarted
+  end
+  return restarted
+end
+
 --- One file's diagnostics; empty when no loaded buffer holds it.
 function M.for_file(path)
   local buf = paths.find_buffer(path, true)

@@ -60,7 +60,7 @@ T.test("native: only a socket of this user's is connected to", function()
   end)
   T.wait(function()
     return err ~= nil
-  end, 3000, "connect result")
+  end, nil, "connect result")
   vim.env.TMPDIR = old_tmp
   T.ok(err:find("is not a socket", 1, true), err)
 end)
@@ -74,7 +74,7 @@ T.test("wsl: a discovery folder that cannot be made stops listening, so the next
   end)
   T.wait(function()
     return result ~= nil
-  end, 3000, "listen result")
+  end, nil, "listen result")
   local listening, port = transport.is_listening(), transport.port
   transport.stop_listening()
   config.setup({})

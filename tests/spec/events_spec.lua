@@ -59,7 +59,7 @@ T.test("a watched file reports the changes of one moment as one edit in the text
 
   T.wait(function()
     return #of(sent, "editor/documentChanged") >= 1
-  end, 2000, "the changes are sent from the main loop")
+  end, nil, "the changes are sent from the main loop")
   local changes = of(sent, "editor/documentChanged")
   T.eq(1, #changes, "one notification for the moment")
   local c = changes[1].params
@@ -81,7 +81,7 @@ T.test("changes at different moments are sent apart, each in the text before it,
     vim.cmd(cmd)
     T.wait(function()
       return #of(sent, "editor/documentChanged") >= count
-    end, 2000, cmd)
+    end, nil, cmd)
   end
   vim.api.nvim_win_set_cursor(0, { 2, 4 }) -- after the emoji
   change("normal! iX", 1)
@@ -134,7 +134,7 @@ T.test("random edits in moments: each edit sent, applied to the app's text, give
     local before = count
     T.wait(function()
       return #of(sent, "editor/documentChanged") > before
-    end, 2000, "the moment is sent")
+    end, nil, "the moment is sent")
     local changes = of(sent, "editor/documentChanged")
     for i = before + 1, #changes do
       local c = changes[i].params
@@ -158,7 +158,7 @@ T.test("emptying a watched buffer and filling it again, in one moment or apart, 
     fn()
     T.wait(function()
       return #of(sent, "editor/documentChanged") > before
-    end, 2000, "the moment is sent")
+    end, nil, "the moment is sent")
     for _, c in ipairs(vim.list_slice(of(sent, "editor/documentChanged"), before + 1)) do
       doc = apply_to(doc, c.params.edits[1])
       T.eq(c.params.text, doc)
@@ -218,7 +218,7 @@ T.test("a substitution over a large watched file reads the buffer once per send,
     vim.cmd("silent %s/old_name/new_name/")
     T.wait(function()
       return #of(sent, "editor/documentChanged") >= 1
-    end, 5000, "the substitution is sent")
+    end, nil, "the substitution is sent")
   end)
   vim.api.nvim_buf_get_lines = real
   assert(ok, err)
@@ -243,7 +243,7 @@ T.test("a visual p over several lines reaches the app as one edit holding the wh
 
   T.wait(function()
     return #of(sent, "editor/documentChanged") >= 1
-  end, 2000, "the paste is sent")
+  end, nil, "the paste is sent")
   local changes = of(sent, "editor/documentChanged")
   T.eq(1, #changes, "one notification")
   local edit = changes[1].params.edits[1]
@@ -265,7 +265,7 @@ T.test("a one-line paste keeps its whole line, not just the renamed word", funct
 
   T.wait(function()
     return #of(sent, "editor/documentChanged") >= 1
-  end, 2000, "the paste is sent")
+  end, nil, "the paste is sent")
   local edit = of(sent, "editor/documentChanged")[1].params.edits[1]
   T.eq("  let runningTotal = 0;", edit.text)
   T.eq({ start = { line = 1, character = 0 }, ["end"] = { line = 1, character = 14 } }, edit.range)
@@ -280,7 +280,7 @@ T.test("an unwatched file reports changes debounced, without edits or text", fun
   T.eq(0, #of(sent, "editor/documentChanged"), "nothing at once")
   T.wait(function()
     return #of(sent, "editor/documentChanged") > 0
-  end, 2000, "debounced change")
+  end, nil, "debounced change")
   local c = of(sent, "editor/documentChanged")
   T.eq(1, #c, "two quick changes make one notification")
   T.eq({ filePath = path, version = vim.b[buf].changedtick }, c[1].params)
@@ -313,7 +313,7 @@ T.test("save, close, active document and problems events", function()
   vim.diagnostic.set(ns, b1, { { lnum = 0, col = 0, message = "m2", severity = vim.diagnostic.severity.WARN } })
   T.wait(function()
     return #of(sent, "editor/problemsChanged") > 0
-  end, 2000, "problemsChanged")
+  end, nil, "problemsChanged")
   T.eq(1, #of(sent, "editor/problemsChanged"))
   T.eq(nil, of(sent, "editor/problemsChanged")[1].params)
   local problems = host.handlers["editor/getProblems"]()

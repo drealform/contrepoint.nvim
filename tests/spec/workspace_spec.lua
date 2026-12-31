@@ -138,7 +138,7 @@ T.test("a :cd to another project reconnects; :lcd, the same project and the home
       init._on_dir_changed("tabpage")
       T.wait(function()
         return #calls == 2
-      end, 1000, "disconnect, then connect")
+      end, nil, "disconnect, then connect")
       T.eq({ "disconnect", "connect:startup" }, calls)
     end)
   end)
@@ -191,7 +191,7 @@ T.test("editor/openFolder answers first, then :cd's into the folder, and the Dir
       T.eq({ true }, answers)
       T.wait(function()
         return #calls >= 2
-      end, 1000, "disconnect, then connect: " .. vim.inspect(calls))
+      end, nil, "disconnect, then connect: " .. vim.inspect(calls))
       T.eq({ "disconnect", "connect:startup" }, calls)
       T.eq(paths.key(plain), paths.key(workspace.current_dir()))
     end)

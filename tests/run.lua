@@ -32,9 +32,10 @@ function T.ok(cond, msg)
   end
 end
 
---- Waits on the event loop (tests only) until `cond()` is true.
+--- Waits on the event loop (tests only) until `cond()` is true. The limit only ends a hang: a slow machine is well
+--- within it.
 function T.wait(cond, ms, msg)
-  if not vim.wait(ms or 3000, cond, 10) then
+  if not vim.wait(ms or 30000, cond, 10) then
     error("timed out: " .. (msg or "condition"), 2)
   end
 end

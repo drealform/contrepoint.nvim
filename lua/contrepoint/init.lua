@@ -5,7 +5,7 @@ local state = require("contrepoint.state")
 
 local M = {}
 
-M.version = "0.1.5"
+M.version = "0.1.6"
 
 local reconnect_timer = nil
 local connecting = false

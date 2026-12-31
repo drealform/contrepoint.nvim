@@ -21,7 +21,7 @@ local function swapped_file(name, keep_running)
   T.ok(job > 0, "the second Neovim started")
   T.wait(function()
     return vim.uv.fs_stat(ready) ~= nil and #vim.fn.glob(dir .. "/*.sw?", false, true) > 0
-  end, 10000, "its swap file, with the change preserved")
+  end, nil, "its swap file, with the change preserved")
   if not keep_running then
     -- A real crash: jobstop first closes the job's input, and a Neovim that sees it end can shut down and delete
     -- its swap file (it did on macOS). A killed process runs no cleanup (TerminateProcess on Windows).
@@ -162,7 +162,7 @@ T.test("lsp: a file with a crashed Neovim's swap file is loaded for a server wit
     end, 300)
     T.wait(function()
       return got ~= nil
-    end, 2000, "an answer")
+    end, nil, "an answer")
     T.ok(got, "a buffer")
     T.eq(nil, asked, "no swap prompt")
     T.eq({ "held" }, vim.api.nvim_buf_get_lines(got, 0, -1, false))
@@ -200,7 +200,7 @@ T.test("lsp: a buffer of the user's, unloaded, with a crashed Neovim's swap file
     end, 300)
     T.wait(function()
       return got ~= nil
-    end, 2000, "an answer")
+    end, nil, "an answer")
     T.eq(nil, asked, "no swap prompt")
     T.eq(users, got, "the user's buffer")
     T.eq({ "held" }, vim.api.nvim_buf_get_lines(got, 0, -1, false))

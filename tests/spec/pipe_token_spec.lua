@@ -193,8 +193,12 @@ T.test("a refusal for the token stays quiet until attempts meet it for the grace
   notice.show = function(text)
     shown[#shown + 1] = text
   end
+  -- The grace time runs on this clock, which only the test moves.
+  local real_hrtime, now_ms = vim.uv.hrtime, 0
+  vim.uv.hrtime = function()
+    return now_ms * 1e6
+  end
   local grace = transport.TOKEN_REFUSAL_GRACE_MS
-  transport.TOKEN_REFUSAL_GRACE_MS = 200
   transport.token_accepted()
   local ok, err = pcall(function()
     -- Connected while the app was still writing its token: quiet, however often within the grace time.
@@ -202,19 +206,19 @@ T.test("a refusal for the token stays quiet until attempts meet it for the grace
     make(TOKEN):feed(hello(1, nil))
     T.eq(0, #shown)
     -- No pipe on the next attempt (the app restarting): the next refusal starts quiet again.
-    vim.wait(250)
+    now_ms = now_ms + grace
     transport.token_not_refused()
     make(TOKEN):feed(hello(1, nil))
     T.eq(0, #shown)
     -- Met again after the grace time: told once.
-    vim.wait(250)
+    now_ms = now_ms + grace
     make(TOKEN):feed(hello(1, nil))
     T.eq(1, #shown, vim.inspect(shown))
     make(TOKEN):feed(hello(1, nil))
     T.eq(1, #shown)
   end)
   notice.show = real_show
-  transport.TOKEN_REFUSAL_GRACE_MS = grace
+  vim.uv.hrtime = real_hrtime
   transport.token_accepted()
   config.setup({})
   T.ok(ok, err)

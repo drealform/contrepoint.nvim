@@ -72,12 +72,71 @@ T.test("a buffer a language server is attached to answers the plain list", funct
   T.ok(id, "client started")
   T.wait(function()
     return diagnostics.has_source(buf)
-  end, 2000, "client attached")
+  end, nil, "client attached")
   T.eq({}, answer({ filePath = path }))
   local client = vim.lsp.get_client_by_id(id)
   if vim.fn.has("nvim-0.11") == 1 then
     client:stop(true)
   else
     client.stop(true)
+  end
+end)
+
+T.test("restart: the servers of the buffers with errors start again, no others", function()
+  local diagnostics = require("contrepoint.diagnostics")
+  if not diagnostics.can_restart_servers() then
+    T.eq(false, diagnostics.restart_servers(), "an older Neovim offers no restart")
+    return
+  end
+  -- A server in this process: it answers every request with an empty result and counts its starts.
+  local starts = {}
+  local function server(name)
+    return function(dispatchers)
+      starts[name] = (starts[name] or 0) + 1
+      local closing = false
+      -- Neovim starts the server again only once this one says it has ended.
+      local function close()
+        if closing then
+          return
+        end
+        closing = true
+        vim.schedule(function()
+          dispatchers.on_exit(0, 0)
+        end)
+      end
+      return {
+        request = function(method, _, callback)
+          callback(nil, method == "initialize" and { capabilities = {} } or vim.NIL)
+          return true, 1
+        end,
+        notify = function(method)
+          if method == "exit" then
+            close()
+          end
+          return true
+        end,
+        is_closing = function()
+          return closing
+        end,
+        terminate = close,
+      }
+    end
+  end
+  local broken = T.file("Broken.cs", "class A {}\n")
+  vim.lsp.start({ name = "with errors", cmd = server("with errors") }, { bufnr = broken })
+  local fine = T.file("Fine.cs", "class B {}\n")
+  vim.lsp.start({ name = "fine", cmd = server("fine") }, { bufnr = fine })
+  T.eq(false, diagnostics.restart_servers(), "no errors, nothing to restart")
+
+  local ns = vim.api.nvim_create_namespace("contrepoint.restart.test")
+  vim.diagnostic.set(ns, broken, { { lnum = 0, col = 0, message = "not found", severity = vim.diagnostic.severity.ERROR } })
+  T.eq(true, require("contrepoint.host").handlers["editor/restartLanguageServer"]({}))
+  T.wait(function()
+    return starts["with errors"] == 2
+  end, 30000, "the server with errors started again")
+  T.eq(1, starts.fine, "the other server was left alone")
+  vim.diagnostic.reset(ns, broken)
+  for _, client in ipairs(vim.lsp.get_clients()) do
+    client:stop(true)
   end
 end)

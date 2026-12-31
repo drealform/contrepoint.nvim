@@ -14,7 +14,7 @@ local log = require("contrepoint.log")
 
 local M = {}
 
-M.PLUGIN_VERSION = "0.1.5"
+M.PLUGIN_VERSION = "0.1.6"
 M.PROTOCOL_VERSION = 1
 
 -- VS Code's language ids where Neovim's filetype differs.
@@ -324,6 +324,7 @@ H["editor/hello"] = function(params, _, conn)
       choose = true,
       openFolder = true,
       closeDocument = true,
+      restartLanguageServer = diagnostics.can_restart_servers(),
     },
     reveal = true,
     reason = reason,
@@ -688,6 +689,10 @@ H["editor/closeDocument"] = function(params)
     return { closed = false }
   end
   return { closed = true }
+end
+
+H["editor/restartLanguageServer"] = function()
+  return diagnostics.restart_servers()
 end
 
 H["editor/getDocumentSymbols"] = function(params, reply)

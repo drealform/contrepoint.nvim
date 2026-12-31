@@ -34,7 +34,7 @@ T.test("an app message answers at once, never through the prompting vim.notify, 
   T.eq(nil, echoed) -- shown on the next turn of the event loop, after the answer
   T.wait(function()
     return echoed ~= nil
-  end, 1000, "echo")
+  end, nil, "echo")
   notice.builtin = real_builtin
   vim.api.nvim_echo = real_echo
   vim.notify = real
@@ -56,7 +56,7 @@ T.test("an app message that names Contrepoint already is not prefixed twice", fu
   ui.show_message("Applied.", false)
   T.wait(function()
     return #echoed == 2
-  end, 1000, "both echoes")
+  end, nil, "both echoes")
   notice.builtin, vim.api.nvim_echo = real_builtin, real_echo
   T.eq("Contrepoint: Anchor matches 3 places", echoed[1])
   T.eq("Contrepoint: Applied.", echoed[2])
@@ -105,7 +105,7 @@ T.test("a message during a selection stands whole in one window, which goes when
   vim.cmd("normal! \27")
   T.wait(function()
     return #floats() == 0
-  end, 1000, "closed with the selection")
+  end, nil, "closed with the selection")
   notice.builtin = real_builtin
 end)
 

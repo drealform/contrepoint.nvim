@@ -252,7 +252,7 @@ T.test("launcher: app_build terminal runs the program in a split, shows it again
   T.ok(launcher.show_terminal())
   T.eq(buf, vim.api.nvim_win_get_buf(0))
   vim.fn.jobstop(vim.bo[buf].channel)
-  T.ok(vim.wait(5000, function() return not vim.api.nvim_buf_is_valid(buf) end))
+  T.ok(vim.wait(30000, function() return not vim.api.nvim_buf_is_valid(buf) end))
   T.eq(false, launcher.show_terminal())
   config.setup({})
 end)
@@ -283,7 +283,9 @@ T.test("launcher: starting a build from the plugin's own old folder moves it int
     vim.fn.mkdir(vim.fs.dirname(busy), "p")
     vim.uv.fs_copyfile((vim.env.SystemRoot or "C:/Windows") .. "/System32/PING.EXE", busy)
     local proc = vim.system({ busy, "-n", "30", "127.0.0.1" }, { cwd = T.tmp })
-    vim.wait(500)
+    T.wait(function()
+      return install.has_running_program(vim.fs.dirname(busy))
+    end, nil, "the copy runs")
     local ok, kept = pcall(launcher.prepare, busy)
     local running = install.has_running_program(vim.fs.dirname(busy))
     proc:kill(9)
@@ -377,16 +379,24 @@ local function install_from_fake_release(name, lad, sha)
   end)
   T.wait(function()
     return hash ~= nil
-  end, 10000, "hash")
+  end, nil, "hash")
   local files = { { name = zip_name, kind = "app-godot", platform = "win-x64", size = vim.uv.fs_stat(zip).size, sha256 = sha or hash, url = "http://127.0.0.1/x" } }
   vim.fn.mkdir(site .. "/releases/latest/download", "p")
   vim.fn.mkdir(site .. "/releases/download/v9.8.7", "p")
   vim.fn.writefile({ vim.json.encode({ schema = 1, version = "9.8.7", files = files }) }, site .. "/releases/latest/download/contrepoint-manifest.json")
   vim.uv.fs_copyfile(zip, site .. "/releases/download/v9.8.7/" .. zip_name)
 
-  local port = 18000 + (vim.uv.os_getpid() % 1000)
-  local server = vim.system({ python, "-m", "http.server", tostring(port), "--bind", "127.0.0.1", "--directory", site })
-  vim.wait(1500)
+  -- Port 0: the system gives a free one, and the server's first line names it once it listens.
+  local said, port = "", nil
+  local server = vim.system({ python, "-u", "-m", "http.server", "0", "--bind", "127.0.0.1", "--directory", site }, {
+    stdout = function(_, data)
+      said = said .. (data or "")
+      port = port or said:match("port (%d+)")
+    end,
+  })
+  T.wait(function()
+    return port ~= nil
+  end, nil, "the local server listens")
   local old_env, old_lad, old_appdata = vim.env.WB_RELEASE_BASE_URL, vim.env.LOCALAPPDATA, vim.env.APPDATA
   vim.env.WB_RELEASE_BASE_URL = "http://127.0.0.1:" .. port .. "/releases/download"
   vim.env.LOCALAPPDATA = lad
@@ -549,7 +559,9 @@ T.test("install: a running app is listed from Windows with its program", functio
   local program = dir .. "/Contrepoint.Godot.exe"
   vim.uv.fs_copyfile((vim.env.SystemRoot or "C:/Windows") .. "/System32/PING.EXE", program)
   local proc = vim.system({ program, "-n", "15", "127.0.0.1" })
-  vim.wait(1000)
+  T.wait(function()
+    return install.has_running_program(dir)
+  end, nil, "the copy runs")
   local listed
   install.running_programs(function(p)
     listed = p or false

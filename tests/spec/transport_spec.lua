@@ -99,7 +99,7 @@ T.test("native: the plugin connects to the app's Unix socket and answers hello w
   cp.connect({ reason = "command" })
   T.wait(function()
     return table.concat(lines):find("\n") ~= nil
-  end, 3000, "hello answer")
+  end, nil, "hello answer")
   local answer = vim.json.decode(vim.split(table.concat(lines), "\n")[1])
   T.eq(1, answer.id)
   T.eq("command", answer.result.reason)
@@ -119,7 +119,7 @@ T.test("native: the plugin connects to the app's Unix socket and answers hello w
       end
     end
     return false
-  end, 3000, "editor/attach")
+  end, nil, "editor/attach")
   cp.disconnect()
   client:close()
   server:close()
@@ -168,7 +168,7 @@ T.test("every method of the protocol has a handler", function()
     "editor/clearHighlights", "editor/setClipboard", "editor/showMessage", "editor/confirm", "editor/choose", "editor/moveToTrash",
     "editor/getDocumentSymbols", "editor/findReferences", "editor/findReferencesInFile", "editor/getProblems",
     "editor/getFileDiagnostics", "editor/findDeclarationFiles", "editor/showDiff", "editor/watchDocuments",
-    "editor/reveal", "editor/openFolder", "editor/closeDocument",
+    "editor/reveal", "editor/openFolder", "editor/closeDocument", "editor/restartLanguageServer",
   }
   local handlers = require("contrepoint.host").handlers
   for _, m in ipairs(methods) do

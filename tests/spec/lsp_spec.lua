@@ -79,7 +79,7 @@ T.test("no language server: symbols answer null", function()
   end)
   T.wait(function()
     return done
-  end, 5000)
+  end, nil)
   T.eq(nil, result)
   local done2, refs = false, "unset"
   lsp.find_references("A.B", 10, function(res)
@@ -87,7 +87,7 @@ T.test("no language server: symbols answer null", function()
   end)
   T.wait(function()
     return done2
-  end, 5000)
+  end, nil)
   T.eq(nil, refs)
 end)
 
@@ -124,7 +124,7 @@ T.test("a buffer wiped before the server answers: symbols and references answer 
     end)
     T.wait(function()
       return done
-    end, 2000, "document_symbols answered")
+    end, nil, "document_symbols answered")
     T.eq(nil, result)
   end)
   buf, path = T.file("wiped2.cs", "class A { void B() {} }\n")
@@ -137,7 +137,7 @@ T.test("a buffer wiped before the server answers: symbols and references answer 
     end)
     T.wait(function()
       return done
-    end, 2000, "find_references_in_file answered")
+    end, nil, "find_references_in_file answered")
     T.eq(nil, result)
   end)
 end)
@@ -192,7 +192,7 @@ local function wait_answer(start)
   end)
   T.wait(function()
     return done
-  end, 2000, "answered")
+  end, nil, "answered")
   return result
 end
 

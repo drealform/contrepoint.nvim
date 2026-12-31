@@ -194,6 +194,8 @@ def main():
     check(hello["protocolVersion"] == 1 and hello["pluginVersion"] == plugin_version(), "hello: versions")
     check(hello["reason"] == "startup", "hello: reason startup (auto-connect)")
     check(hello["reveal"] is True, "hello: reveal")
+    # Offered only by a Neovim that has :lsp restart (0.12+).
+    check(isinstance(hello["capabilities"].pop("restartLanguageServer", None), bool), "hello: restartLanguageServer")
     check(hello["capabilities"] == {"decorations": True, "diffView": True, "reliableSaveSignal": True,
                                      "problemsPush": True, "diagnosticsForUnopenedFiles": False,
                                      "windowReload": False, "clipboardPaste": True, "choose": True,
